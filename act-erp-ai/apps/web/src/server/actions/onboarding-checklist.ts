@@ -6,6 +6,7 @@ import { db } from "@/lib/db";
 import { requireAdmin, requireWritableUser } from "@/lib/auth";
 import { ok, failFromUnknown, type ActionResult } from "@/lib/action-result";
 import { assertChecklistOwner, assertEvidenceOwner, canAssignTemplate, handbookReceiptText } from "@/lib/onboarding-checklist";
+import { assignChecklistTemplate, reviewChecklistItem } from "@/server/document-onboarding";
 
 function refresh() {
   revalidatePath("/admin/onboarding/checklists");
@@ -22,26 +23,9 @@ export async function assignOnboardingTemplate(input: z.input<typeof assignSchem
   try {
     const data = assignSchema.parse(input);
     const id = await db.$transaction(async (tx) => {
-      const owner = data.employeeId ? `employee:${data.employeeId}` : `invite:${data.inviteId}`;
-      await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext(${`onboarding-owner:${owner}`}))`;
-      if (data.employeeId) {
-        if (!await tx.employee.findUnique({ where: { id: data.employeeId }, select: { id: true } })) throw new Error("That employee no longer exists.");
-      } else {
-        const invite = await tx.onboardingInvite.findUnique({ where: { id: data.inviteId } });
-        if (!invite || invite.status !== "PENDING" || invite.expiresAt <= new Date()) throw new Error("Choose an unexpired, unused invite.");
-      }
-      const version = await tx.companyDocumentVersion.findUnique({ where: { id: data.versionId }, include: { document: true } });
-      if (!version || !canAssignTemplate(version)) throw new Error("Choose an approved, active onboarding template.");
-      const existing = await tx.onboardingChecklistItem.findFirst({ where: {
-        versionId: data.versionId, ...(data.employeeId ? { employeeId: data.employeeId } : { inviteId: data.inviteId }),
-      } });
-      if (existing) return existing.id;
-      const item = await tx.onboardingChecklistItem.create({ data: {
-        employeeId: data.employeeId ?? null, inviteId: data.inviteId ?? null, versionId: version.id,
-        title: version.document.title, itemType: version.document.category === "HANDBOOK" ? "HANDBOOK" : "FORM", required: data.required,
-      } });
-      await tx.auditLog.create({ data: { actorId: actor.id, actorEmail: actor.email, action: "onboarding.checklist.assign", resource: `OnboardingChecklistItem:${item.id}`, diff: { owner, versionId: version.id, required: data.required } } });
-      return item.id;
+      const result = await assignChecklistTemplate(tx, data);
+      if (result.created) await tx.auditLog.create({ data: { actorId: actor.id, actorEmail: actor.email, action: "onboarding.checklist.assign", resource: `OnboardingChecklistItem:${result.id}`, diff: { owner: result.owner, versionId: result.versionId, required: data.required } } });
+      return result.id;
     });
     refresh();
     return ok({ id });
@@ -108,27 +92,7 @@ export async function reviewOnboardingItem(input: z.input<typeof reviewSchema>):
   try {
     const data = reviewSchema.parse(input);
     await db.$transaction(async (tx) => {
-      await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext(${`onboarding-item:${data.id}`}))`;
-      const item = await tx.onboardingChecklistItem.findUnique({ where: { id: data.id }, include: { acknowledgment: true } });
-      if (!item || !item.employeeId) throw new Error("Review is available after the employee has completed their invite.");
-      if (item.updatedAt.toISOString() !== data.expectedUpdatedAt) throw new Error("This item changed. Refresh before reviewing it.");
-      if (item.acknowledgment && data.decision === "NEEDS_CORRECTION") {
-        throw new Error("This handbook receipt is permanent. Assign a new handbook version if a replacement acknowledgment is needed.");
-      }
-      if (data.decision === "ACCEPTED") {
-        if (item.itemType === "HANDBOOK") {
-          if (!item.acknowledgment) {
-            if (!data.paperEvidenceDocumentId) throw new Error("The employee must acknowledge this handbook, or select their signed paper receipt.");
-            assertEvidenceOwner(await tx.document.findUnique({ where: { id: data.paperEvidenceDocumentId }, select: { employeeId: true } }), item.employeeId);
-            const version = await tx.companyDocumentVersion.findUniqueOrThrow({ where: { id: item.versionId } });
-            await tx.handbookAcknowledgment.create({ data: { checklistItemId: item.id, employeeId: item.employeeId, versionId: item.versionId, acknowledgmentText: handbookReceiptText(item.title, version.version), method: "PAPER", evidenceDocumentId: data.paperEvidenceDocumentId, actorId: actor.id } });
-          }
-        } else {
-          if (item.status !== "SUBMITTED" || !item.submittedDocumentId) throw new Error("An employee-owned completed document must be submitted before acceptance.");
-          assertEvidenceOwner(await tx.document.findUnique({ where: { id: item.submittedDocumentId }, select: { employeeId: true } }), item.employeeId);
-        }
-      }
-      await tx.onboardingChecklistItem.update({ where: { id: item.id }, data: { status: data.decision, reviewNotes: data.reason, reviewedById: actor.id, reviewedAt: new Date() } });
+      const item = await reviewChecklistItem(tx, data, actor.id);
       await tx.auditLog.create({ data: { actorId: actor.id, actorEmail: actor.email, action: "onboarding.checklist.review", resource: `OnboardingChecklistItem:${item.id}`, diff: { before: item.status, after: data.decision, reason: data.reason, versionId: item.versionId } } });
     });
     refresh(); return ok();

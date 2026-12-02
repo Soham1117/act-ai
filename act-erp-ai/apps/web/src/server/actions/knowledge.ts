@@ -7,7 +7,7 @@ import { db } from "@/lib/db";
 import { requireUser, requireWritableUser } from "@/lib/auth";
 import { aiEnabled } from "@/lib/features";
 import { uploadFile } from "@/lib/storage";
-import { enqueueIngestion } from "@/lib/queue";
+import { enqueueOrMarkFailed, replaceKnowledgeGrants } from "@/server/document-knowledge";
 import { audit } from "@/lib/audit";
 import { ok, fail, failFromUnknown, type ActionResult } from "@/lib/action-result";
 
@@ -146,29 +146,6 @@ export async function uploadKnowledgeDocument(
   }
 }
 
-/**
- * Enqueue ingestion; if the queue is unreachable, mark the document FAILED with
- * a reason (instead of leaving it QUEUED forever) so it is visible and retryable.
- */
-async function enqueueOrMarkFailed(documentId: string): Promise<boolean> {
-  try {
-    await enqueueIngestion(documentId);
-    return true;
-  } catch (e) {
-    console.error("[knowledge] enqueue failed for", documentId, e);
-    await db.knowledgeDocument
-      .update({
-        where: { id: documentId },
-        data: {
-          status: "FAILED",
-          failureReason: "Could not start processing (queue unavailable). Use Retry.",
-        },
-      })
-      .catch((e2) => console.error("[knowledge] could not mark FAILED", e2));
-    return false;
-  }
-}
-
 /** Retry ingestion of a FAILED (or stuck QUEUED) document (admin). */
 export async function retryKnowledgeDocument(documentId: string): Promise<ActionResult> {
   if (!aiEnabled) return fail("The knowledge base is not enabled on this deployment.");
@@ -210,13 +187,7 @@ export async function setDocumentGrants(
   }
 
   try {
-    await db.$transaction([
-      db.documentGrant.deleteMany({ where: { documentId } }),
-      db.documentGrant.createMany({
-        data: userIds.map((uid) => ({ documentId, userId: uid, grantedById: user.id })),
-        skipDuplicates: true,
-      }),
-    ]);
+    await db.$transaction((tx) => replaceKnowledgeGrants(tx, documentId, userIds, user.id));
 
     await audit({
       action: "knowledge.set_grants",

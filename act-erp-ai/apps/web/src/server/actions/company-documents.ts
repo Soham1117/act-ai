@@ -8,7 +8,8 @@ import { db } from "@/lib/db";
 import { requireAdmin } from "@/lib/auth";
 import { uploadFile, deleteFile } from "@/lib/storage";
 import { validateUpload } from "@/lib/upload-validation";
-import { companyDocumentSchema, allowedCompanyPurpose, type CompanyDocumentInput } from "@/lib/company-documents";
+import { companyDocumentSchema, type CompanyDocumentInput } from "@/lib/company-documents";
+import { insertCompanyDocumentVersion, promoteCompanyVersion } from "@/server/document-company";
 import { ok, fail, failFromUnknown, type ActionResult } from "@/lib/action-result";
 
 function refresh() { revalidatePath("/admin/documents/company"); revalidatePath("/admin/onboarding/checklists"); }
@@ -27,25 +28,10 @@ export async function uploadCompanyDocument(input: CompanyDocumentInput, file: {
     stagedPath = `company-library/${documentId}/${versionId}/${validation.safeFileName}`;
     await uploadFile("documents", stagedPath, file.bytes, {contentType: validation.contentType});
     await db.$transaction(async (tx) => {
-      await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext(${`company-document:${documentId}`}))`;
-      if (data.documentId) {
-        const doc = await tx.companyDocument.findUnique({where: {id: documentId}});
-        if (!doc || doc.isArchived) throw new Error("This document is missing or archived. Refresh the page.");
-        if (doc.category !== data.category) throw new Error("A new version must keep the document category.");
-      } else {
-        await tx.companyDocument.create({data: {id: documentId, title: data.title, category: data.category, issuer: data.issuer || null, createdById: admin.id}});
-      }
-      const previous = await tx.companyDocumentVersion.aggregate({where: {documentId}, _max: {version: true}});
-      await tx.companyDocumentVersion.create({data: {
-        id: versionId, documentId, version: (previous._max.version ?? 0) + 1,
-        originalName: file.name.replace(/[\\/\x00-\x1f]/g, "_").slice(0, 200), fileName: stagedPath!, fileType: validation.contentType,
+      await insertCompanyDocumentVersion(tx, {
+        data, documentId, versionId, stagedPath: stagedPath!, originalName: file.name, contentType: validation.contentType,
         sha256: validation.sha256, sizeBytes: file.bytes.byteLength, createdById: admin.id,
-        year: data.year, quarter: data.quarter,
-        periodStart: data.periodStart ? new Date(`${data.periodStart}T00:00:00Z`) : null,
-        periodEnd: data.periodEnd ? new Date(`${data.periodEnd}T00:00:00Z`) : null,
-        effectiveDate: data.effectiveDate ? new Date(`${data.effectiveDate}T00:00:00Z`) : null,
-        sourceReference: data.sourceReference || null, notes: data.notes || null,
-      }});
+      });
       await tx.auditLog.create({data: {actorId: admin.id, actorEmail: admin.email, action: "company.document.upload", resource: `CompanyDocumentVersion:${versionId}`, diff: {documentId, category: data.category, sha256: validation.sha256}}});
     });
     stagedPath = null;
@@ -63,15 +49,7 @@ export async function approveCompanyVersion(input: {id: string; purpose: string;
   try {
     const data = z.object({id: z.string().min(1), purpose: z.enum(["HR_ONLY", "ONBOARDING_TEMPLATE", "BENEFIT_RESOURCE"]), reason: z.string().trim().min(3).max(500)}).parse(input);
     await db.$transaction(async (tx) => {
-      const version = await tx.companyDocumentVersion.findUnique({where: {id: data.id}, include: {document: true}});
-      if (!version || version.document.isArchived) throw new Error("This version is missing or archived.");
-      if (!allowedCompanyPurpose(version.document.category, data.purpose)) throw new Error("This category cannot be used for that purpose. Payroll and tax documents remain HR only.");
-      if (version.status === "APPROVED") {
-        if (version.purpose === data.purpose) return;
-        throw new Error("An approved version's purpose cannot change. Upload a new version instead.");
-      }
-      const updated = await tx.companyDocumentVersion.updateMany({where: {id: data.id, status: "DRAFT"}, data: {status: "APPROVED", purpose: data.purpose, approvedAt: new Date(), approvedById: admin.id}});
-      if (updated.count !== 1) throw new Error("This version changed during review. Refresh the page.");
+      if (await promoteCompanyVersion(tx, {id: data.id, purpose: data.purpose, approvedById: admin.id}) === "unchanged") return;
       await tx.auditLog.create({data: {actorId: admin.id, actorEmail: admin.email, action: "company.document.approve", resource: `CompanyDocumentVersion:${data.id}`, diff: {purpose: data.purpose, reason: data.reason}}});
     });
     refresh(); return ok();

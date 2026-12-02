@@ -1,29 +1,37 @@
 "use server";
 
 import { z } from "zod";
-import { applyDailyLunch } from "@/server/lunch";
-import type { TimeBreak, TimeEntry } from "@prisma/client";
 import { db } from "@/lib/db";
 import { requireAdmin } from "@/lib/auth";
 import { audit } from "@/lib/audit";
 import { notifyEmployees } from "@/lib/notify";
 import { ok, fail, failFromUnknown, type ActionResult } from "@/lib/action-result";
-import { businessDateOnly, formatBusinessTime, formatDateOnly } from "@/lib/format";
+import { businessDateOnly, formatBusinessTime } from "@/lib/format";
 import {
   ADMIN_MAX_SHIFT_MS,
-  BUSINESS_TZ,
   MAX_SHIFT_MINUTES,
-  businessLocalToDate,
   computeEntryTotals,
   isStaleShift,
-  breakMinutes,
   validateEntryTimes,
 } from "@/lib/time-rules";
-import { closeOpenEntry, revalidateTimePages, withEmployeeLock, type Tx } from "@/server/time-core";
+import { revalidateTimePages, withEmployeeLock } from "@/server/time-core";
 import { resolveHourlyRate } from "@/lib/time-rate";
 import { closedPeriodMessage } from "@/server/payroll-close";
-
-type EntryWithBreaks = TimeEntry & { breaks: TimeBreak[] };
+import {
+  assertJobCode,
+  correctionNotice,
+  createManualEntryInTx,
+  deleteEntryInTx,
+  editEntryInTx,
+  findOverlap,
+  forceClockOutInTx,
+  overlapMessage,
+  parseBreaks,
+  parseLocal,
+  reopenEntryInTx,
+  snapshot,
+  type ParsedBreak,
+} from "@/server/time-admin-core";
 
 const reasonSchema = z
   .string()
@@ -40,127 +48,8 @@ const breakSchema = z.object({
 const notesSchema = z.string().trim().max(1000, "Keep notes under 1000 characters.").nullable().optional();
 const jobCodeSchema = z.string().trim().min(1, "Choose a job code.").max(40);
 
-const OPEN: readonly string[] = ["ACTIVE", "ON_BREAK"];
-const isOpen = (e: { status: string }) => OPEN.includes(e.status);
-
-function snapshot(e: EntryWithBreaks) {
-  return {
-    clockIn: e.clockIn.toISOString(),
-    clockOut: e.clockOut?.toISOString() ?? null,
-    jobCode: e.jobCode,
-    notes: e.timesheetNotes,
-    status: e.status,
-    approvalStatus: e.approvalStatus,
-    totalBreakMin: e.totalBreakMin,
-    totalWorkMin: e.totalWorkMin,
-    autoClosed: e.autoClosed,
-    breaks: e.breaks
-      .slice()
-      .sort((a, b) => a.startTime.getTime() - b.startTime.getTime())
-      .map((b) => ({
-        start: b.startTime.toISOString(),
-        end: b.endTime?.toISOString() ?? null,
-        durationMin: b.durationMin,
-      })),
-  };
-}
-
-function payableTimeChanged(
-  entry: EntryWithBreaks,
-  next: {
-    clockIn: Date;
-    clockOut: Date | null;
-    jobCode: string;
-    breaks: { startTime: Date; endTime: Date | null }[];
-  },
-): boolean {
-  if (entry.clockIn.getTime() !== next.clockIn.getTime()) return true;
-  if ((entry.clockOut?.getTime() ?? null) !== (next.clockOut?.getTime() ?? null)) return true;
-  if (entry.jobCode !== next.jobCode) return true;
-
-  const breakKey = (b: { startTime: Date; endTime: Date | null }) =>
-    `${b.startTime.getTime()}:${b.endTime?.getTime() ?? "open"}`;
-  const beforeBreaks = entry.breaks.map(breakKey).sort();
-  const afterBreaks = next.breaks.map(breakKey).sort();
-  return (
-    beforeBreaks.length !== afterBreaks.length ||
-    beforeBreaks.some((value, index) => value !== afterBreaks[index])
-  );
-}
-
-async function findOverlap(
-  tx: Tx,
-  employeeId: string,
-  excludeId: string | null,
-  start: Date,
-  end: Date | null,
-) {
-  return tx.timeEntry.findFirst({
-    where: {
-      employeeId,
-      ...(excludeId ? { id: { not: excludeId } } : {}),
-      status: { not: "REJECTED" },
-      ...(end ? { clockIn: { lt: end } } : {}),
-      OR: [{ clockOut: null }, { clockOut: { gt: start } }],
-    },
-    select: { clockIn: true, clockOut: true },
-  });
-}
-
-function overlapMessage(o: { clockIn: Date; clockOut: Date | null }) {
-  return `That time overlaps another entry (${formatDateOnly(businessDateOnly(o.clockIn))} ${formatBusinessTime(o.clockIn)} to ${o.clockOut ? formatBusinessTime(o.clockOut) : "still open"}). Adjust the times or fix the other entry first.`;
-}
-
-async function assertJobCode(code: string, unchanged?: string): Promise<string | null> {
-  if (unchanged && code === unchanged) return null;
-  const jc = await db.jobCode.findUnique({ where: { code } });
-  if (!jc) return `Job code ${code} doesn't exist.`;
-  if (!jc.isActive) return `Job code ${code} is inactive. Choose an active job code.`;
-  return null;
-}
-
-function parseLocal(value: string, label: string): { date: Date } | { error: string } {
-  // During the repeated fall-back hour, admin-entered times consistently mean
-  // the later (standard-time) occurrence. This explicit policy prevents host-
-  // dependent normalization while preserving the existing datetime-local UI.
-  const d = businessLocalToDate(value, BUSINESS_TZ, "later");
-  if (!d) {
-    return {
-      error: `${label} isn't a valid America/Chicago date and time. During spring-forward, 2:00–2:59 AM does not exist; choose the actual time before or after the clock change.`,
-    };
-  }
-  return { date: d };
-}
-
-type ParsedBreak = { id?: string; startTime: Date; endTime: Date | null };
-
-function parseBreaks(
-  input: { id?: string; start: string; end?: string | null }[],
-): { breaks: ParsedBreak[] } | { error: string } {
-  const out: ParsedBreak[] = [];
-  for (const b of input) {
-    const s = parseLocal(b.start, "Break start");
-    if ("error" in s) return s;
-    let endTime: Date | null = null;
-    if (b.end) {
-      const e = parseLocal(b.end, "Break end");
-      if ("error" in e) return e;
-      endTime = e.date;
-    } else {
-      return { error: "Every break needs an end time. Remove the break or enter when it ended." };
-    }
-    out.push({ id: b.id, startTime: s.date, endTime });
-  }
-  return { breaks: out };
-}
-
 async function notifyCorrection(employeeId: string, date: Date, headline: string, reason: string) {
-  await notifyEmployees([employeeId], {
-    type: "TIME",
-    title: headline,
-    message: `${headline} for ${formatDateOnly(date)}. Reason: ${reason}`,
-    link: "/dashboard/time-tracking",
-  });
+  await notifyEmployees([employeeId], correctionNotice(date, headline, reason));
 }
 
 // ──────────────────────────────────────────────────────────────────────
@@ -207,125 +96,20 @@ export async function adminUpdateTimeEntry(
     if (!existing) return fail("That time entry no longer exists. Refresh the page.");
     const closedMsg = await closedPeriodMessage(existing.date, businessDateOnly(ci.date));
     if (closedMsg) return fail(closedMsg);
-    const jcErr = await assertJobCode(data.jobCode, existing.jobCode);
+    const jcErr = await assertJobCode(db, data.jobCode, existing.jobCode);
     if (jcErr) return fail(jcErr);
 
-    const result = await withEmployeeLock(existing.employeeId, async (tx) => {
-      const entry = await tx.timeEntry.findUnique({
-        where: { id: data.id },
-        include: { breaks: true },
-      });
-      if (!entry) return { error: "That time entry no longer exists. Refresh the page." };
-      const open = isOpen(entry);
-
-      if (open && clockOut) {
-        return { error: "This shift is still open. Use Force clock-out to close it." };
-      }
-      if (open && parsedBreaks) {
-        return { error: "Close the shift (force clock-out) before editing its breaks." };
-      }
-      if (!open && !clockOut) {
-        return { error: "Enter a clock-out time, or reopen the entry instead." };
-      }
-
-      const nextBreaks: ParsedBreak[] = open
-        ? entry.breaks.map((b) => ({ id: b.id, startTime: b.startTime, endTime: b.endTime }))
-        : (parsedBreaks ??
-          entry.breaks.map((b) => ({ id: b.id, startTime: b.startTime, endTime: b.endTime })));
-
-      const timeErr = validateEntryTimes({
+    const result = await withEmployeeLock(existing.employeeId, (tx) =>
+      editEntryInTx(tx, data.id, {
         clockIn: ci.date,
         clockOut,
-        breaks: nextBreaks,
-        maxShiftMs: ADMIN_MAX_SHIFT_MS,
-      });
-      if (timeErr) return { error: timeErr };
-
-      const overlap = await findOverlap(tx, entry.employeeId, entry.id, ci.date, clockOut);
-      if (overlap) return { error: overlapMessage(overlap) };
-
-      const before = snapshot(entry);
-
-      if (!open) {
-        const keepIds = new Set(nextBreaks.map((b) => b.id).filter(Boolean) as string[]);
-        const toDelete = entry.breaks.filter((b) => !keepIds.has(b.id)).map((b) => b.id);
-        if (toDelete.length) await tx.timeBreak.deleteMany({ where: { id: { in: toDelete } } });
-        for (const b of nextBreaks) {
-          const dur = breakMinutes(b, ci.date, clockOut!);
-          if (b.id && entry.breaks.some((x) => x.id === b.id)) {
-            await tx.timeBreak.update({
-              where: { id: b.id },
-              data: { startTime: b.startTime, endTime: b.endTime, durationMin: dur },
-            });
-          } else {
-            await tx.timeBreak.create({
-              data: {
-                timeEntryId: entry.id,
-                startTime: b.startTime,
-                endTime: b.endTime,
-                durationMin: dur,
-                type: "BREAK",
-              },
-            });
-          }
-        }
-      }
-
-      const totals = clockOut
-        ? computeEntryTotals({
-            clockIn: ci.date,
-            clockOut,
-            breaks: nextBreaks,
-            maxShiftMs: ADMIN_MAX_SHIFT_MS,
-          })
-        : null;
-      // Keep the rate stamped when the entry was worked; only re-resolve when the
-      // job code changes or no rate was ever stamped. A note or time fix must not
-      // rewrite pay after the employee's rate has changed.
-      const rate =
-        data.jobCode !== entry.jobCode || entry.rate == null
-          ? await resolveHourlyRate(tx, entry.employeeId, data.jobCode)
-          : entry.rate;
-      const reapprovalRequired =
-        entry.approvalStatus === "APPROVED" &&
-        payableTimeChanged(entry, {
-          clockIn: ci.date,
-          clockOut,
-          jobCode: data.jobCode,
-          breaks: nextBreaks,
-        });
-
-      const updated = await tx.timeEntry.update({
-        where: { id: entry.id },
-        data: {
-          clockIn: ci.date,
-          clockOut,
-          date: businessDateOnly(ci.date),
-          jobCode: data.jobCode,
-          rate,
-          timesheetNotes: data.notes?.trim() ? data.notes.trim() : null,
-          ...(totals
-            ? { totalBreakMin: totals.totalBreakMin, totalWorkMin: totals.totalWorkMin }
-            : {}),
-          autoClosed: false,
-          lastEditedById: admin.id,
-          editReason: data.reason,
-          ...(reapprovalRequired
-            ? {
-                status: "COMPLETED" as const,
-                approvalStatus: "PENDING" as const,
-                approvedById: null,
-                approvalDate: null,
-                approvalNotes: null,
-              }
-            : {}),
-        },
-        include: { breaks: true },
-      });
-      await applyDailyLunch(tx, "employee", entry.employeeId, entry.date, updated.date);
-      const fresh = await tx.timeEntry.findUniqueOrThrow({ where: { id: entry.id }, include: { breaks: true } });
-      return { entry, updated: fresh, before, after: snapshot(fresh), reapprovalRequired };
-    });
+        jobCode: data.jobCode,
+        notes: data.notes,
+        parsedBreaks,
+        reason: data.reason,
+        adminId: admin.id,
+      }),
+    );
     if ("error" in result) return fail(result.error!);
 
     await audit({
@@ -400,7 +184,7 @@ export async function adminCreateManualTimeEntry(
     if (!employee) return fail("That employee no longer exists.");
     const closedMsg = await closedPeriodMessage(businessDateOnly(ci.date));
     if (closedMsg) return fail(closedMsg);
-    const jcErr = await assertJobCode(data.jobCode);
+    const jcErr = await assertJobCode(db, data.jobCode);
     if (jcErr) return fail(jcErr);
 
     const timeErr = validateEntryTimes({
@@ -411,53 +195,18 @@ export async function adminCreateManualTimeEntry(
     });
     if (timeErr) return fail(timeErr);
 
-    const totals = computeEntryTotals({
-      clockIn: ci.date,
-      clockOut: co.date,
-      breaks: pb.breaks,
-      maxShiftMs: ADMIN_MAX_SHIFT_MS,
-    });
-    const now = new Date();
-
-    const result = await withEmployeeLock(employee.id, async (tx) => {
-      const overlap = await findOverlap(tx, employee.id, null, ci.date, co.date);
-      if (overlap) return { error: overlapMessage(overlap) };
-      const rate = await resolveHourlyRate(tx, employee.id, data.jobCode);
-      const created = await tx.timeEntry.create({
-        data: {
-          employeeId: employee.id,
-          date: businessDateOnly(ci.date),
-          clockIn: ci.date,
-          clockOut: co.date,
-          jobCode: data.jobCode,
-          rate,
-          source: "MANUAL",
-          status: data.approve ? "APPROVED" : "COMPLETED",
-          approvalStatus: data.approve ? "APPROVED" : "PENDING",
-          approvedById: data.approve ? admin.employeeId : null,
-          approvalDate: data.approve ? now : null,
-          approvalNotes: data.approve ? "Approved when entered by admin." : null,
-          totalBreakMin: totals.totalBreakMin,
-          totalWorkMin: totals.totalWorkMin,
-          timesheetNotes: data.notes?.trim() ? data.notes.trim() : null,
-          lastEditedById: admin.id,
-          editReason: `Manual entry: ${data.reason}`,
-          breaks: {
-            create: pb.breaks.map((b) => ({
-              startTime: b.startTime,
-              endTime: b.endTime,
-              durationMin: breakMinutes(b, ci.date, co.date),
-              type: "BREAK" as const,
-            })),
-          },
-        },
-        include: { breaks: true },
-      });
-      await applyDailyLunch(tx, "employee", employee.id, created.date);
-      return {
-        created: await tx.timeEntry.findUniqueOrThrow({ where: { id: created.id }, include: { breaks: true } }),
-      };
-    });
+    const result = await withEmployeeLock(employee.id, (tx) =>
+      createManualEntryInTx(tx, employee.id, {
+        clockIn: ci.date,
+        clockOut: co.date,
+        breaks: pb.breaks,
+        jobCode: data.jobCode,
+        notes: data.notes,
+        reason: data.reason,
+        adminId: admin.id,
+        approverEmployeeId: data.approve ? admin.employeeId : null,
+      }),
+    );
     if ("error" in result) return fail(result.error!);
 
     await audit({
@@ -525,7 +274,7 @@ export async function adminAddMissedClockIn(
     }
     const closedMsg = await closedPeriodMessage(businessDateOnly(ci.date));
     if (closedMsg) return fail(closedMsg);
-    const jcErr = await assertJobCode(data.jobCode);
+    const jcErr = await assertJobCode(db, data.jobCode);
     if (jcErr) return fail(jcErr);
 
     const result = await withEmployeeLock(employee.id, async (tx) => {
@@ -606,43 +355,9 @@ export async function adminForceClockOut(
     });
     if (!found) return fail("That time entry no longer exists. Refresh the page.");
 
-    const result = await withEmployeeLock(found.employeeId, async (tx) => {
-      const entry = await tx.timeEntry.findUnique({
-        where: { id: data.id },
-        include: { breaks: true },
-      });
-      if (!entry) return { error: "That time entry no longer exists. Refresh the page." };
-      if (!isOpen(entry)) {
-        return { error: "That shift was already closed. Refresh the page." };
-      }
-      const timeErr = validateEntryTimes({
-        clockIn: entry.clockIn,
-        clockOut: co.date,
-        breaks: entry.breaks.map((b) => ({ startTime: b.startTime, endTime: b.endTime })),
-        maxShiftMs: ADMIN_MAX_SHIFT_MS,
-      });
-      if (timeErr) return { error: timeErr };
-      const overlap = await findOverlap(tx, entry.employeeId, entry.id, entry.clockIn, co.date);
-      if (overlap) return { error: overlapMessage(overlap) };
-
-      const before = snapshot(entry);
-      const closed = await closeOpenEntry(
-        tx,
-        entry,
-        co.date,
-        {
-          autoClosed: false,
-          lastEditedById: admin.id,
-          editReason: `Forced clock-out: ${data.reason}`,
-        },
-        ADMIN_MAX_SHIFT_MS,
-      );
-      const after = await tx.timeEntry.findUniqueOrThrow({
-        where: { id: entry.id },
-        include: { breaks: true },
-      });
-      return { entry, closed: closed.entry, before, after: snapshot(after) };
-    });
+    const result = await withEmployeeLock(found.employeeId, (tx) =>
+      forceClockOutInTx(tx, data.id, co.date, data.reason, admin.id),
+    );
     if ("error" in result) return fail(result.error!);
 
     await audit({
@@ -688,16 +403,7 @@ export async function adminDeleteTimeEntry(
     const closedMsg = await closedPeriodMessage(found.date);
     if (closedMsg) return fail(closedMsg);
 
-    const result = await withEmployeeLock(found.employeeId, async (tx) => {
-      const entry = await tx.timeEntry.findUnique({
-        where: { id: data.id },
-        include: { breaks: true },
-      });
-      if (!entry) return null;
-      await tx.timeEntry.delete({ where: { id: entry.id } });
-      await applyDailyLunch(tx, "employee", entry.employeeId, entry.date);
-      return entry;
-    });
+    const result = await withEmployeeLock(found.employeeId, (tx) => deleteEntryInTx(tx, data.id));
     if (!result) return fail("That time entry was already deleted. Refresh the page.");
 
     await audit({
@@ -744,49 +450,9 @@ export async function adminReopenTimeEntry(
     const closedMsg = await closedPeriodMessage(found.date);
     if (closedMsg) return fail(closedMsg);
 
-    const result = await withEmployeeLock(found.employeeId, async (tx) => {
-      const entry = await tx.timeEntry.findUnique({
-        where: { id: data.id },
-        include: { breaks: true },
-      });
-      if (!entry) return { error: "That time entry no longer exists. Refresh the page." };
-      if (isOpen(entry) || !entry.clockOut) {
-        return { error: "That shift is already open." };
-      }
-      if (isStaleShift(entry.clockIn)) {
-        return {
-          error: `This entry started more than ${MAX_SHIFT_MINUTES / 60} hours ago, so it can't be reopened. Edit its clock-out time instead.`,
-        };
-      }
-      const other = await tx.timeEntry.findFirst({
-        where: { employeeId: entry.employeeId, status: { in: ["ACTIVE", "ON_BREAK"] } },
-        select: { id: true },
-      });
-      if (other) {
-        return { error: "This employee is currently clocked in on another entry. Close that one first." };
-      }
-      const before = snapshot(entry);
-      const updated = await tx.timeEntry.update({
-        where: { id: entry.id },
-        data: {
-          clockOut: null,
-          status: "ACTIVE",
-          approvalStatus: "PENDING",
-          approvedById: null,
-          approvalDate: null,
-          approvalNotes: null,
-          autoClosed: false,
-          totalWorkMin: 0,
-          totalBreakMin: entry.totalBreakMin - entry.lunchMin,
-          lunchMin: 0,
-          lastEditedById: admin.id,
-          editReason: `Reopened: ${data.reason}`,
-        },
-        include: { breaks: true },
-      });
-      await applyDailyLunch(tx, "employee", entry.employeeId, entry.date);
-      return { entry, updated, before, after: snapshot(updated) };
-    });
+    const result = await withEmployeeLock(found.employeeId, (tx) =>
+      reopenEntryInTx(tx, data.id, data.reason, admin.id),
+    );
     if ("error" in result) return fail(result.error!);
 
     await audit({

@@ -1,19 +1,16 @@
 "use server";
 
-import { revalidatePath } from "next/cache";
+import { deactivateBenefitPlanRecord, replacePlanTiers, revalidateBenefits, rollForwardPlanRecord } from "@/server/benefit-plan-admin";
+import { confirmationAgeCost } from "@/server/benefit-confirmation";
+import { assertNoOverlap, dayKey, parseDay, validDay } from "@/server/benefit-rules";
 import { z } from "zod";
 import { db } from "@/lib/db";
 import { employeePrivateSelect, readEmployeePrivateDetails } from "@/server/employee-private-data";
 import { requireAdmin } from "@/lib/auth";
 import { audit } from "@/lib/audit";
 import { notifyEmployees } from "@/lib/notify";
-import type { BenefitType, Prisma } from "@prisma/client";
 import { tierLabel, utcToday } from "@/lib/benefits";
-import {
-  resolveMedicalEmployeeCost,
-  validateAgeBands,
-  type AgeRateBand,
-} from "@/lib/benefit-age-rates";
+import { validateAgeBands } from "@/lib/benefit-age-rates";
 import { ok, fail, failFromUnknown, type ActionFail, type ActionResult } from "@/lib/action-result";
 
 /**
@@ -70,51 +67,6 @@ function failBadMemberId(
   );
 }
 
-const FAR_FUTURE = new Date(8640000000000000);
-
-/**
- * "At most one current row per benefit type" is a temporal invariant no
- * `@@unique` can express — enforced here instead. Violating it double-counts
- * the cost tile and renders two medical cards. Scoped by plan *type*, not
- * plan id, since a renewal creates a new plan row of the same type.
- *
- * Throws a plain Error with a user-facing message so callers can map via
- * failFromUnknown / Error.message when aborting a transaction.
- */
-async function assertNoOverlap(
-  tx: Prisma.TransactionClient,
-  table: "benefitEnrollment" | "retirementElection",
-  args: {
-    employeeId: string;
-    planType: BenefitType;
-    effectiveDate: Date;
-    endDate: Date | null;
-    excludeId?: string;
-  },
-) {
-  const candidates = await (tx[table] as typeof tx.benefitEnrollment).findMany({
-    where: {
-      employeeId: args.employeeId,
-      plan: { type: args.planType },
-      id: args.excludeId ? { not: args.excludeId } : undefined,
-    },
-    select: { effectiveDate: true, endDate: true },
-  });
-  const newEnd = args.endDate ?? FAR_FUTURE;
-  const overlaps = candidates.some((c) => {
-    const cEnd = c.endDate ?? FAR_FUTURE;
-    return args.effectiveDate < cEnd && c.effectiveDate < newEnd;
-  });
-  if (overlaps) {
-    const label = args.planType.replace(/_/g, " ").toLowerCase();
-    throw new Error(
-      `This employee already has a ${label} row covering an overlapping date range. At most one ` +
-        `current row per benefit type is allowed — end the existing one first, or use "Change tier" ` +
-        `for a mid-year switch.`,
-    );
-  }
-}
-
 // ── Plan catalog ──────────────────────────────────────────────────────
 
 const ageRateSchema = z.object({
@@ -141,15 +93,6 @@ const planSchema = z.object({
   notes: z.string().optional(),
 });
 
-function revalidateBenefits() {
-  revalidatePath("/dashboard/benefits");
-  revalidatePath("/admin/benefits");
-  revalidatePath("/admin/employees", "layout");
-}
-
-const dayKey = (d: Date) => d.toISOString().slice(0, 10);
-const parseDay = (s: string) => new Date(`${s}T00:00:00.000Z`);
-const validDay = (s: string) => /^\d{4}-\d{2}-\d{2}$/.test(s) && !Number.isNaN(parseDay(s).getTime());
 
 /** In-app notice; never throws, never blocks the admin action. */
 function notifyBenefits(employeeIds: string[], title: string, message: string, localization: { key: string; params: Record<string, string | number> }) {
@@ -233,7 +176,7 @@ export async function updateBenefitPlan(
 export async function deactivateBenefitPlan(id: string): Promise<ActionResult<{ id: string }>> {
   await requireAdmin();
   try {
-    const plan = await db.benefitPlan.update({ where: { id }, data: { isActive: false } });
+    const plan = await deactivateBenefitPlanRecord(db, { id });
     await audit({ action: "benefits.deactivate_plan", resource: `BenefitPlan:${id}` });
     revalidateBenefits();
     return ok({ id: plan.id });
@@ -358,34 +301,7 @@ export async function upsertBenefitPlan(
         id = created.id;
       }
 
-      if (data.tiers && data.type !== "RETIREMENT_401K") {
-        const keep = new Set(data.tiers.map((t) => t.tier));
-        const existingTiers = await tx.benefitPlanTier.findMany({ where: { planId: id } });
-        const removed = existingTiers.filter((t) => !keep.has(t.tier));
-        if (removed.length > 0) {
-          const inUse = await tx.benefitEnrollment.groupBy({
-            by: ["tier"],
-            where: { planId: id, tier: { in: removed.map((t) => t.tier) } },
-            _count: { _all: true },
-          });
-          if (inUse.length > 0) {
-            const names = inUse.map((u) => `${tierLabel(u.tier)} (${u._count._all})`).join(", ");
-            throw new Error(
-              `Can't remove a tier that employees are enrolled in: ${names}. End or change those enrollments first.`,
-            );
-          }
-          await tx.benefitPlanTier.deleteMany({
-            where: { planId: id, tier: { in: removed.map((t) => t.tier) } },
-          });
-        }
-        for (const t of data.tiers) {
-          await tx.benefitPlanTier.upsert({
-            where: { planId_tier: { planId: id, tier: t.tier } },
-            create: { planId: id, tier: t.tier, employeeCost: t.employeeCost, employerCost: t.employerCost },
-            update: { employeeCost: t.employeeCost, employerCost: t.employerCost },
-          });
-        }
-      }
+      if (data.tiers && data.type !== "RETIREMENT_401K") await replacePlanTiers(tx, id, data.tiers);
       if (data.ageRates) {
         await tx.benefitPlanAgeRate.deleteMany({ where: { planId: id } });
         if (data.ageRates.length > 0) {
@@ -587,29 +503,9 @@ export async function confirmEnrollment(id: string): Promise<ActionResult<{ id: 
       return fail("That enrollment has already ended; there is nothing to confirm.", "errors.benefits.thatEnrollmentHasAlreadyEndedThere_881a9");
     }
 
-    let lockedAgeCost: number | null = null;
-    if (
-      row.plan.type === "MEDICAL" &&
-      row.plan.ageRates.length > 0 &&
-      row.employeeCostOverride == null &&
-      row.tier
-    ) {
-      const bands: AgeRateBand[] = row.plan.ageRates.map((r) => ({
-        ageFrom: r.ageFrom,
-        ageTo: r.ageTo,
-        monthlyEmployeeCost: Number(r.monthlyEmployeeCost),
-        perPay26EmployeeCost: Number(r.perPay26EmployeeCost),
-      }));
-      const privateDob = (await readEmployeePrivateDetails(row.employee)).dateOfBirth;
-      const band = resolveMedicalEmployeeCost(bands, privateDob, row.effectiveDate);
-      if (!band) {
-        return fail(
-          "This medical plan uses age-banded rates. Add the employee's date of birth, or enter an employee cost override before confirming.",
-        );
-      }
-      lockedAgeCost =
-        row.plan.costPeriod === "PER_PAYCHECK" ? band.perPay26EmployeeCost : band.monthlyEmployeeCost;
-    }
+    const lock = await confirmationAgeCost(row);
+    if ("error" in lock) return fail(lock.error);
+    const lockedAgeCost = lock.cost;
 
     await db.benefitEnrollment.update({
       where: { id },
@@ -1022,134 +918,9 @@ export async function rollForwardPlanYear(
     const newEnd = parseDay(data.planYearEnd);
     if (newEnd <= newStart) return fail("The new plan year must end after it starts.", "errors.benefits.theNewPlanYearMustEnd_1ce63");
 
-    const result = await db.$transaction(async (tx) => {
-      const oldPlan = await tx.benefitPlan.findUnique({
-        where: { id: data.oldPlanId },
-        include: { tiers: true },
-      });
-      if (!oldPlan) {
-        throw new Error("That benefit plan no longer exists. Refresh the page and try again.");
-      }
-      const already = await tx.benefitPlan.findUnique({
-        where: { rolledFromId: oldPlan.id },
-        select: { name: true, planYearStart: true, planYearEnd: true },
-      });
-      if (already) {
-        throw new Error(
-          `This plan was already rolled forward (new plan year ${dayKey(already.planYearStart)} to ${dayKey(already.planYearEnd)}). Refresh the page.`,
-        );
-      }
-      if (newStart < oldPlan.planYearEnd) {
-        throw new Error(
-          `The new plan year can't start before the current one ends (${dayKey(oldPlan.planYearEnd)}).`,
-        );
-      }
-
-      // Tier prices: the old plan's, overridden by whatever was supplied.
-      const prices = new Map(
-        oldPlan.tiers.map((t) => [
-          t.tier,
-          { employeeCost: Number(t.employeeCost), employerCost: Number(t.employerCost) },
-        ]),
-      );
-      if (oldPlan.type !== "RETIREMENT_401K") {
-        for (const t of data.tiers ?? []) {
-          prices.set(t.tier, { employeeCost: t.employeeCost, employerCost: t.employerCost });
-        }
-      }
-
-      const isRetirement = oldPlan.type === "RETIREMENT_401K";
-      const openEnrollments = isRetirement
-        ? []
-        : await tx.benefitEnrollment.findMany({ where: { planId: oldPlan.id, endDate: null } });
-      const openElections = isRetirement
-        ? await tx.retirementElection.findMany({ where: { planId: oldPlan.id, endDate: null } })
-        : [];
-
-      for (const row of [...openEnrollments, ...openElections]) {
-        if (row.effectiveDate >= newStart) {
-          throw new Error(
-            "An open enrollment starts on or after the new plan year start. Pick a later start date, or end that enrollment first.",
-          );
-        }
-      }
-      for (const en of openEnrollments) {
-        if (en.tier && !prices.has(en.tier)) {
-          throw new Error(
-            `Employees are enrolled in the ${tierLabel(en.tier)} tier but it has no price. Enter a price for it.`,
-          );
-        }
-      }
-
-      const newPlan = await tx.benefitPlan.create({
-        data: {
-          type: oldPlan.type,
-          name: oldPlan.name,
-          carrierName: oldPlan.carrierName,
-          groupNumber: oldPlan.groupNumber,
-          carrierPhone: oldPlan.carrierPhone,
-          carrierPortalUrl: oldPlan.carrierPortalUrl,
-          planYearStart: newStart,
-          planYearEnd: newEnd,
-          costPeriod: oldPlan.costPeriod,
-          matchDescription: oldPlan.matchDescription,
-          vestingDescription: oldPlan.vestingDescription,
-          rolledFromId: oldPlan.id,
-          createdById: admin.id,
-        },
-      });
-
-      if (prices.size > 0) {
-        await tx.benefitPlanTier.createMany({
-          data: [...prices.entries()].map(([tier, p]) => ({
-            planId: newPlan.id,
-            tier,
-            employeeCost: p.employeeCost,
-            employerCost: p.employerCost,
-          })),
-        });
-      }
-
-      for (const e of openElections) {
-        await tx.retirementElection.update({ where: { id: e.id }, data: { endDate: newStart } });
-        await tx.retirementElection.create({
-          data: {
-            employeeId: e.employeeId,
-            planId: newPlan.id,
-            status: e.status,
-            preTaxPercent: e.preTaxPercent,
-            rothPercent: e.rothPercent,
-            flatAmountPerPay: e.flatAmountPerPay,
-            effectiveDate: newStart,
-            confirmedAsOf: new Date(),
-            createdById: admin.id,
-          },
-        });
-      }
-      for (const en of openEnrollments) {
-        await tx.benefitEnrollment.update({ where: { id: en.id }, data: { endDate: newStart } });
-        await tx.benefitEnrollment.create({
-          data: {
-            employeeId: en.employeeId,
-            planId: newPlan.id,
-            tier: en.tier,
-            status: en.status,
-            effectiveDate: newStart,
-            memberId: en.memberId,
-            confirmedAsOf: new Date(),
-            createdById: admin.id,
-          },
-        });
-      }
-
-      await tx.benefitPlan.update({ where: { id: oldPlan.id }, data: { isActive: false } });
-
-      return {
-        planId: newPlan.id,
-        planName: oldPlan.name,
-        employeeIds: [...openEnrollments, ...openElections].map((r) => r.employeeId),
-      };
-    });
+    const result = await db.$transaction((tx) =>
+      rollForwardPlanRecord(tx, { oldPlanId: data.oldPlanId, newStart, newEnd, tiers: data.tiers, actorId: admin.id }),
+    );
 
     await audit({
       action: "benefits.roll_forward_plan_year",

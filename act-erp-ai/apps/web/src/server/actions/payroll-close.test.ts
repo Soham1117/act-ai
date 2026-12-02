@@ -2,7 +2,6 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 
 const mocks = vi.hoisted(() => ({
   admin: vi.fn(),
-  audit: vi.fn(),
   counts: vi.fn(),
   database: {
     $transaction: vi.fn(),
@@ -12,7 +11,7 @@ const mocks = vi.hoisted(() => ({
   },
 }));
 vi.mock("@/lib/auth", () => ({ requireAdmin: mocks.admin }));
-vi.mock("@/lib/audit", () => ({ audit: mocks.audit }));
+vi.mock("@/lib/audit", () => ({ audit: vi.fn() }));
 vi.mock("@/lib/db", () => ({ db: mocks.database }));
 vi.mock("@/lib/storage", () => ({ deleteFile: vi.fn() }));
 vi.mock("next/cache", () => ({ revalidatePath: vi.fn() }));
@@ -107,8 +106,11 @@ describe("reopenPayrollPeriod", () => {
     expect(mocks.database.payrollCalendar.update).toHaveBeenCalledWith(
       expect.objectContaining({ data: { closedAt: null, closedById: null } }),
     );
-    expect(mocks.audit).toHaveBeenCalledWith(
-      expect.objectContaining({ action: "payroll.period.reopen" }),
+    expect(mocks.database.auditLog.create).toHaveBeenCalledWith(
+      expect.objectContaining({ data: expect.objectContaining({
+        action: "payroll.period.reopen",
+        diff: expect.objectContaining({ reason: "Late correction for Ann" }),
+      }) }),
     );
   });
 });

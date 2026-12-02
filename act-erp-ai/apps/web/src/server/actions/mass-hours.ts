@@ -1,22 +1,16 @@
 "use server";
 
 import { z } from "zod";
-import { applyDailyLunch } from "@/server/lunch";
 import { db } from "@/lib/db";
 import { requireAdmin } from "@/lib/auth";
 import { audit } from "@/lib/audit";
 import { ok, fail, failFromUnknown, type ActionResult } from "@/lib/action-result";
 import { businessDateOnly } from "@/lib/format";
-import {
-  businessLocalToDate,
-  computeEntryTotals,
-  validateEntryTimes,
-  BUSINESS_TZ,
-} from "@/lib/time-rules";
+import { BUSINESS_TZ } from "@/lib/time-rules";
 import { revalidateTimePages, withEmployeeLock } from "@/server/time-core";
 import { effectivePeriodStatus } from "@/lib/payroll-period";
 import { closedPeriodMessage } from "@/server/payroll-close";
-import { resolveHourlyRate } from "@/lib/time-rate";
+import { createMassHoursEntryInTx, planMassHours } from "@/server/mass-hours-core";
 
 const schema = z.object({
   employeeIds: z.array(z.string().min(1)).min(1).max(200),
@@ -32,32 +26,7 @@ const schema = z.object({
   approve: z.boolean().optional(),
 });
 
-function localStamp(date: string, hm: string): Date {
-  const parsed = businessLocalToDate(`${date}T${hm}`);
-  if (!parsed) throw new Error(`Invalid local time ${date} ${hm}`);
-  return parsed;
-}
-
-
-/** One break centred in the shift; null when no break is requested. */
-function middleBreak(clockIn: Date, clockOut: Date, breakMin: number) {
-  if (breakMin <= 0) return null;
-  const mid = (clockIn.getTime() + clockOut.getTime()) / 2;
-  return {
-    startTime: new Date(mid - (breakMin * 60_000) / 2),
-    endTime: new Date(mid + (breakMin * 60_000) / 2),
-  };
-}
-
-function plan(data: z.infer<typeof schema>) {
-  const clockIn = localStamp(data.date, data.clockInTime);
-  const clockOut = localStamp(data.date, data.clockOutTime);
-  const brk = middleBreak(clockIn, clockOut, data.breakMin);
-  const breaks = brk ? [{ id: undefined, ...brk }] : [];
-  const timeErr = validateEntryTimes({ clockIn, clockOut, breaks });
-  const totals = timeErr ? null : computeEntryTotals({ clockIn, clockOut, breaks });
-  return { clockIn, clockOut, brk, timeErr, totals };
-}
+const plan = planMassHours;
 
 export async function previewMassHours(
   input: z.infer<typeof schema>,
@@ -135,7 +104,6 @@ export async function commitMassHours(
     }
     const { clockIn, clockOut, brk, timeErr, totals } = plan(req);
     if (timeErr || !totals) return fail(timeErr ?? "Invalid shift.");
-    const now = new Date();
 
     const closedMsg = await closedPeriodMessage(businessDateOnly(clockIn));
     if (closedMsg) return fail(closedMsg);
@@ -163,54 +131,9 @@ export async function commitMassHours(
     }
 
     for (const employeeId of req.employeeIds) {
-      const result = await withEmployeeLock(employeeId, async (tx) => {
-        const overlap = await tx.timeEntry.findFirst({
-          where: {
-            employeeId,
-            clockIn: { lt: clockOut },
-            OR: [{ clockOut: null }, { clockOut: { gt: clockIn } }],
-          },
-          select: { id: true },
-        });
-        if (overlap) return { skipped: true as const };
-
-        const rate = await resolveHourlyRate(tx, employeeId, req.jobCode);
-        const entry = await tx.timeEntry.create({
-          data: {
-            employeeId,
-            date: businessDateOnly(clockIn),
-            clockIn,
-            clockOut,
-            jobCode: req.jobCode,
-            rate,
-            source: "MANUAL",
-            status: req.approve ? "APPROVED" : "COMPLETED",
-            approvalStatus: req.approve ? "APPROVED" : "PENDING",
-            approvedById: req.approve ? admin.employeeId : null,
-            approvalDate: req.approve ? now : null,
-            approvalNotes: req.approve ? "Approved via mass hours." : null,
-            totalBreakMin: totals.totalBreakMin,
-            totalWorkMin: totals.totalWorkMin,
-            lastEditedById: admin.id,
-            editReason: `Mass hours: ${req.reason}`,
-            ...(brk
-              ? {
-                  breaks: {
-                    create: {
-                      startTime: brk.startTime,
-                      endTime: brk.endTime,
-                      durationMin: totals.totalBreakMin,
-                      type: "BREAK" as const,
-                    },
-                  },
-                }
-              : {}),
-          },
-          select: { id: true },
-        });
-        await applyDailyLunch(tx, "employee", employeeId, businessDateOnly(clockIn));
-        return { skipped: false as const, id: entry.id };
-      });
+      const result = await withEmployeeLock(employeeId, (tx) =>
+        createMassHoursEntryInTx(tx, employeeId, req, { clockIn, clockOut, brk, timeErr, totals }, admin.id, admin.employeeId ?? null),
+      );
       if (result.skipped) {
         skipped += 1;
       } else {

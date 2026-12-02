@@ -2017,6 +2017,43 @@ model WatchRun {
 }
 
 /// Per-rule switches plus the shared policy (rule id "policy").
+model HermesOperationApproval {
+  id                String    @id @default(uuid()) @db.Uuid
+  operation         String
+  targetId          String
+  intent            String
+  reason            String?
+  /// sha256 of the canonical operation input when the approval came from a HermesApprovalRequest.
+  inputDigest       String?
+  expectedUpdatedAt DateTime?
+  approvedById      String    @db.Uuid
+  createdAt         DateTime  @default(now())
+  expiresAt         DateTime
+  consumedAt        DateTime?
+}
+
+/// A Hermes proposal for an approval-gated write. An admin decision turns it into a HermesOperationApproval.
+model HermesApprovalRequest {
+  id                String    @id @default(uuid()) @db.Uuid
+  operation         String
+  targetId          String
+  intent            String
+  input             Json
+  inputDigest       String
+  expectedUpdatedAt DateTime?
+  summary           String?
+  credentialId      String
+  requestId         String
+  status            String    @default("PENDING") // PENDING | APPROVED | DECLINED | STALE
+  createdAt         DateTime  @default(now())
+  expiresAt         DateTime
+  decidedById       String?   @db.Uuid
+  decidedAt         DateTime?
+  approvalId        String?   @db.Uuid
+
+  @@index([status, expiresAt])
+}
+
 model WatchRuleConfig {
   ruleId      String   @id
   enabled     Boolean  @default(true)

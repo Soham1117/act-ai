@@ -118,15 +118,29 @@ export async function expireClosedEntryProposals(now: Date): Promise<{ expired: 
   return counts;
 }
 
-export async function decideProposal(actor: Actor, input: { id: string; action: Decision; confirmedActualEnd?: boolean }): Promise<ActionResult<{ id: string; status: string }>> {
+type DecisionResult = ActionResult<{ id: string; status: string }>;
+class SoftFailure extends Error { constructor(readonly result: DecisionResult) { super("decision rejected"); } }
+
+/**
+ * `beforeCommit` runs inside the decision transaction after the actor and proposal are checked. It may throw to roll
+ * back. With a hook, a failed decision also rolls back, so a claim made by the hook is never consumed by a failure.
+ */
+export async function decideProposal(
+  actor: Actor,
+  input: { id: string; action: Decision; confirmedActualEnd?: boolean },
+  options?: { beforeCommit?: (tx: Tx, proposal: { id: string; status: string; updatedAt: Date }) => Promise<void> },
+): Promise<DecisionResult> {
   let employeeId: string | null = null;
   try {
     const found = await db.watchProposal.findUnique({ where: { id: input.id }, select: { employeeId: true } });
     if (!found) return fail("That proposal no longer exists.");
     employeeId = found.employeeId;
-    return await withEmployeeLock(found.employeeId, async (tx) => {
+    return await withEmployeeLock(found.employeeId, async (tx) => { const result = await (async (): Promise<DecisionResult> => {
       await assertActor(tx, actor);
       const proposal = await tx.watchProposal.findUniqueOrThrow({ where: { id: input.id } });
+      if (options?.beforeCommit) {
+        try { await options.beforeCommit(tx, proposal); } catch (hookError) { throw new SoftFailure(failFromUnknown(hookError)); }
+      }
       if (input.action === "APPROVE" && input.confirmedActualEnd !== true) return fail("Confirm that the proposed clock-out is the actual time worked before applying this correction.");
       if ((input.action === "APPROVE" && proposal.status === "APPLIED") || (input.action === "REJECT" && proposal.status === "REJECTED") || (input.action === "UNDO" && proposal.status === "UNDONE")) return ok({ id: proposal.id, status: proposal.status });
       if ((input.action === "UNDO" ? proposal.status !== "APPLIED" : proposal.status !== "PENDING")) return fail("That action no longer applies to this proposal.");
@@ -178,8 +192,12 @@ export async function decideProposal(actor: Actor, input: { id: string; action: 
       await tx.watchProposal.update({ where: { id: proposal.id }, data: { status, ...(status === "APPLIED" ? { after } : {}), decidedById: actor.id, decidedAt: new Date(), lastError: null } });
       await log(tx, actor, proposal.id, input.action === "APPROVE" ? "apply" : "undo", { entryId: entry.id, before, after, reason: proposal.reason });
       return ok({ id: proposal.id, status });
+    })();
+    if (!result.ok && options?.beforeCommit) throw new SoftFailure(result);
+    return result;
     });
   } catch (error) {
+    if (error instanceof SoftFailure) return error.result;
     const failure = failFromUnknown(error);
     if (employeeId) {
       try {

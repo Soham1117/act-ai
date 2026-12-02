@@ -33,6 +33,7 @@ import {
   type ContractEntryWithBreaks,
   type Tx,
 } from "@/server/contract-time-core";
+import { applyContractWorkerStatusInTx } from "@/server/contract-worker-status";
 
 // All actions here require an admin (`requireAdmin`, same guard as
 // time-admin.ts). Approvals are stored against the admin USER id/name, never
@@ -346,31 +347,9 @@ export async function endContractWorker(
       if ("error" in e) return fail(e.error);
       end = e.date;
     }
-    const result = await withContractWorkerLock(id, async (tx) => {
-      const worker = await tx.contractWorker.findUnique({ where: { id } });
-      if (!worker) return { error: "That worker no longer exists. Refresh the page." };
-      if (end.getTime() < worker.startDate.getTime()) {
-        return { error: "The end date can't be before the start date." };
-      }
-      const open = await tx.contractTimeEntry.findFirst({
-        where: { contractWorkerId: id, status: { in: ["ACTIVE", "ON_BREAK"] } },
-        orderBy: { clockIn: "desc" },
-        include: { breaks: true },
-      });
-      let closedId: string | null = null;
-      if (open) {
-        await closeOpenContractEntry(tx, open, new Date(), {
-          lastEditedById: admin.id,
-          editReason: "Clocked out because the contract was ended by an admin.",
-        });
-        closedId = open.id;
-      }
-      await tx.contractWorker.update({
-        where: { id },
-        data: { status: "ENDED", endDate: end },
-      });
-      return { worker, closedId };
-    });
+    const result = await withContractWorkerLock(id, (tx) =>
+      applyContractWorkerStatusInTx(tx, { id, action: "end", date: end, editorId: admin.id }),
+    );
     if ("error" in result) return fail(result.error!);
 
     await audit({
@@ -379,11 +358,11 @@ export async function endContractWorker(
       diff: {
         workerId: result.worker.workerId,
         endDate: end.toISOString().slice(0, 10),
-        closedTimeEntryId: result.closedId,
+        closedTimeEntryId: result.closedIds[0] ?? null,
       },
     });
     revalidateAll();
-    return ok({ id, closedOpenEntry: !!result.closedId });
+    return ok({ id, closedOpenEntry: result.closedIds.length > 0 });
   } catch (err) {
     return failFromUnknown(err);
   }
@@ -398,25 +377,9 @@ export async function setContractWorkerActive(
   try {
     const active = z.boolean().parse(isActive);
     const status = active ? "ACTIVE" : "INACTIVE";
-    const result = await withContractWorkerLock(id, async (tx) => {
-      const worker = await tx.contractWorker.findUnique({ where: { id } });
-      if (!worker) return { error: "That worker no longer exists. Refresh the page." };
-      if (worker.status === "ENDED") return { error: "Reactivate the ended assignment before changing active status." };
-      if (worker.status === status) return { worker, changed: false, closedIds: [] };
-      const open = active ? [] : await tx.contractTimeEntry.findMany({
-        where: { contractWorkerId: id, status: { in: ["ACTIVE", "ON_BREAK"] } },
-        include: { breaks: true },
-      });
-      const now = new Date();
-      for (const entry of open) {
-        await closeOpenContractEntry(tx, entry, now, {
-          lastEditedById: admin.id,
-          editReason: "Clocked out because the worker was made inactive by an admin.",
-        });
-      }
-      await tx.contractWorker.update({ where: { id }, data: { status } });
-      return { worker, changed: true, closedIds: open.map((entry) => entry.id) };
-    });
+    const result = await withContractWorkerLock(id, (tx) =>
+      applyContractWorkerStatusInTx(tx, { id, action: active ? "activate" : "deactivate", editorId: admin.id }),
+    );
     if ("error" in result) return fail(result.error!);
     if (result.changed) {
       await audit({
@@ -437,7 +400,7 @@ export async function reactivateContractWorker(
   id: string,
   endDate?: string | null,
 ): Promise<ActionResult<{ id: string }>> {
-  await requireAdmin();
+  const admin = await requireAdmin();
   try {
     let end: Date | null = null;
     if (endDate) {
@@ -445,16 +408,9 @@ export async function reactivateContractWorker(
       if ("error" in e) return fail(e.error);
       end = e.date;
     }
-    const result = await withContractWorkerLock(id, async (tx) => {
-      const worker = await tx.contractWorker.findUnique({ where: { id } });
-      if (!worker) return { error: "That worker no longer exists. Refresh the page." };
-      if (worker.status === "INACTIVE") return { error: "Use Activate for an inactive worker to keep the assignment dates unchanged." };
-      if (end && end.getTime() < worker.startDate.getTime()) {
-        return { error: "The end date can't be before the start date." };
-      }
-      await tx.contractWorker.update({ where: { id }, data: { status: "ACTIVE", endDate: end } });
-      return { worker };
-    });
+    const result = await withContractWorkerLock(id, (tx) =>
+      applyContractWorkerStatusInTx(tx, { id, action: "reactivate", date: end, editorId: admin.id }),
+    );
     if ("error" in result) return fail(result.error!);
     const worker = result.worker;
     await audit({

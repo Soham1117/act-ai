@@ -11,22 +11,17 @@ import {
   type SessionUser,
 } from "@/lib/auth";
 import { audit } from "@/lib/audit";
+import { cancelLeaveInTransaction, leaveCancelledNotification } from "@/server/leave-cancellation";
+import { leaveAdjustedNotification, createLeaveAdjustment, validateLeaveAdjustmentDays } from "@/server/leave-adjust";
+import { leaveDecisionNotification, reviewLeaveInTransaction } from "@/server/leave-review";
+import { createLeaveRequestInTransaction, leaveSubmittedNotification, validateLeaveSubmission } from "@/server/leave-submit";
 import { READ_ONLY_MESSAGE } from "@/lib/access";
 import { notifyAdmins, notifyEmployees } from "@/lib/notify";
-import { businessDateOnly, formatDateOnly } from "@/lib/format";
+import { formatDateOnly } from "@/lib/format";
 import { ok, fail, failFromUnknown, type ActionResult } from "@/lib/action-result";
-import {
-  LEAVE_TYPES,
-  balanceShortfall,
-  findOverlap,
-  fmtDays,
-  leaveDaysForRange,
-  overdrawnYears,
-  parseDateOnly,
-} from "@/lib/leave-balance";
-import { loadBalanceInput, loadPolicies } from "@/lib/leave-balance-db";
+import { LEAVE_TYPES } from "@/lib/leave-balance";
+import { loadPolicies } from "@/lib/leave-balance-db";
 
-const DAY_MS = 86_400_000;
 const leaveTypeEnum = z.enum(LEAVE_TYPES);
 
 function revalidateLeave(employeeId?: string) {
@@ -41,12 +36,6 @@ function isSerializationConflict(err: unknown): boolean {
 }
 const CONFLICT_MESSAGE =
   "Someone else changed leave data at the same moment. Refresh the page and try again.";
-
-function yearsSpanned(start: Date, end: Date): number[] {
-  const out: number[] = [];
-  for (let y = start.getUTCFullYear(); y <= end.getUTCFullYear(); y++) out.push(y);
-  return out;
-}
 
 async function writableOrFail(): Promise<{ user: SessionUser } | { error: string }> {
   try {
@@ -97,125 +86,13 @@ export async function submitLeaveRequest(
     }
     const adminOverride = user.role === "ADMIN" && onBehalf;
 
-    const start = parseDateOnly(data.startDate);
-    const end = parseDateOnly(data.endDate);
-    if (!start || !end)
-      return fail(
-        "Enter valid start and end dates.",
-        "errors.leave.enterValidStartAndEndDates_0926c",
-      );
-    if (end < start) {
-      return fail(
-        "The end date must be on or after the start date. Adjust the dates and try again.",
-        "errors.leave.theEndDateMustBeOn_02af6",
-      );
-    }
-    if ((end.getTime() - start.getTime()) / DAY_MS > 366) {
-      return fail(
-        "Leave requests cannot span more than one year. Split it into separate requests.",
-        "errors.leave.leaveRequestsCannotSpanMoreThan_e148a",
-      );
-    }
-    const today = businessDateOnly();
-    if (start < today && !adminOverride) {
-      return fail(
-        "Start date cannot be in the past. Pick today or a later date.",
-        "errors.leave.startDateCannotBeInThe_75736",
-      );
-    }
+    const validated = validateLeaveSubmission(data, adminOverride);
+    if ("error" in validated)
+      return fail(validated.error, validated.errorCode);
+    const { totalDays } = validated;
 
-    const range = {
-      startDate: start,
-      endDate: end,
-      startHalfDay: !!data.startHalfDay,
-      endHalfDay: !!data.endHalfDay,
-    };
-    const totalDays = leaveDaysForRange(range);
-    if (totalDays <= 0) {
-      return fail(
-        "That range has no working days (weekends are not counted). Pick at least one weekday.",
-        "errors.leave.thatRangeHasNoWorkingDays_020d6",
-      );
-    }
-    const noticeDays = Math.max(
-      0,
-      Math.round((start.getTime() - today.getTime()) / DAY_MS),
-    );
-
-    type TxResult =
-      | {
-          error: string;
-          errorCode?: string;
-          errorParams?: Record<string, string | number>;
-        }
-      | { id: string; name: string };
-    const result: TxResult = await db.$transaction(
-      async (tx): Promise<TxResult> => {
-        const employee = await tx.employee.findUnique({
-          where: { id: employeeId },
-          select: { id: true, name: true, employmentStatus: true },
-        });
-        if (!employee) {
-          return {
-            error:
-              "Your employee profile could not be found. Ask an admin to check your account, then try again.",
-            errorCode: "businessErrors.leave.employeeMissing",
-          };
-        }
-        if (
-          employee.employmentStatus !== "ACTIVE" &&
-          employee.employmentStatus !== "ON_LEAVE"
-        ) {
-          return {
-            error: "Leave can only be requested for active employees.",
-            errorCode: "businessErrors.leave.employeeInactive",
-          };
-        }
-
-        const existing = await tx.leaveRequest.findMany({
-          where: {
-            employeeId,
-            status: { in: ["PENDING", "APPROVED"] },
-            startDate: { lte: end },
-            endDate: { gte: start },
-          },
-        });
-        const clash = findOverlap(range, existing);
-        if (clash) {
-          return {
-            error: `This overlaps your ${clash.status.toLowerCase()} ${clash.leaveType.toLowerCase()} leave (${formatDateOnly(clash.startDate)} to ${formatDateOnly(clash.endDate)}). Cancel that request first or choose different dates.`,
-            errorCode: "businessErrors.leave.overlap",
-            errorParams: {
-              status: clash.status,
-              type: clash.leaveType,
-              startDate: clash.startDate.toISOString().slice(0, 10),
-              endDate: clash.endDate.toISOString().slice(0, 10),
-            },
-          };
-        }
-
-        const balInput = await loadBalanceInput(employeeId, yearsSpanned(start, end), tx);
-        if (balInput) {
-          const short = balanceShortfall(balInput, data.leaveType, range);
-          if (short)
-            return { error: short, errorCode: "businessErrors.leave.balanceShortfall" };
-        }
-
-        const created = await tx.leaveRequest.create({
-          data: {
-            employeeId,
-            leaveType: data.leaveType,
-            startDate: start,
-            endDate: end,
-            startHalfDay: range.startHalfDay,
-            endHalfDay: range.endHalfDay,
-            totalDays,
-            noticeDays,
-            description: data.description?.trim() || null,
-          },
-        });
-        return { id: created.id, name: employee.name };
-      },
+    const result = await db.$transaction(
+      (tx) => createLeaveRequestInTransaction(tx, employeeId, data, validated),
       { isolationLevel: "Serializable" },
     );
     if ("error" in result)
@@ -233,12 +110,7 @@ export async function submitLeaveRequest(
         onBehalf,
       },
     });
-    await notifyAdmins({
-      type: "LEAVE",
-      title: "New leave request",
-      message: `${result.name} requested ${fmtDays(totalDays)} of ${data.leaveType.toLowerCase()} leave (${formatDateOnly(start)} to ${formatDateOnly(end)}).`,
-      link: "/admin/leave",
-    });
+    await notifyAdmins(leaveSubmittedNotification(result.name, data, validated));
     revalidateLeave(employeeId);
     return ok({ id: result.id, totalDays });
   } catch (err) {
@@ -277,110 +149,15 @@ export async function reviewLeave(
       );
     }
 
-    type TxResult =
-      | {
-          error: string;
-          errorCode?: string;
-          errorParams?: Record<string, string | number>;
-        }
-      | {
-          row: {
-            id: string;
-            employeeId: string;
-            status: string;
-            totalDays: number;
-            leaveType: string;
-            startDate: Date;
-            endDate: Date;
-          };
-          overridden: boolean;
-        };
-    const result: TxResult = await db.$transaction(
-      async (tx): Promise<TxResult> => {
-        const lr = await tx.leaveRequest.findUnique({ where: { id: data.requestId } });
-        if (!lr)
-          return {
-            error: "That leave request no longer exists. Refresh the page.",
-            errorCode: "businessErrors.leave.requestMissing",
-          };
-        if (lr.status !== "PENDING") {
-          return {
-            error: `That request is already ${lr.status.toLowerCase()}. Refresh the page.`,
-            errorCode: "businessErrors.leave.requestState",
-            errorParams: { status: lr.status },
-          };
-        }
-
-        let overridden = false;
-        if (data.decision === "APPROVED") {
-          const others = await tx.leaveRequest.findMany({
-            where: {
-              employeeId: lr.employeeId,
-              id: { not: lr.id },
-              status: "APPROVED",
-              startDate: { lte: lr.endDate },
-              endDate: { gte: lr.startDate },
-            },
-          });
-          const clash = findOverlap(lr, others, lr.id);
-          if (clash) {
-            return {
-              error: `This overlaps already-approved ${clash.leaveType.toLowerCase()} leave (${formatDateOnly(clash.startDate)} to ${formatDateOnly(clash.endDate)}). Reject or adjust one of them.`,
-              errorCode: "businessErrors.leave.overlapApproved",
-              errorParams: {
-                type: clash.leaveType,
-                startDate: clash.startDate.toISOString().slice(0, 10),
-                endDate: clash.endDate.toISOString().slice(0, 10),
-              },
-            };
-          }
-          const balInput = await loadBalanceInput(
-            lr.employeeId,
-            yearsSpanned(lr.startDate, lr.endDate),
-            tx,
-          );
-          if (balInput) {
-            const over = overdrawnYears(balInput, lr.leaveType, lr);
-            if (over.length > 0) {
-              if (!data.overrideBalance) {
-                return {
-                  error: `Approving would put the employee's ${lr.leaveType.toLowerCase()} balance below zero for ${over.join(", ")}. Adjust their balance first, or approve with the override option and a reason.`,
-                  errorCode: "businessErrors.leave.overdrawn",
-                  errorParams: { type: lr.leaveType, years: over.join(", ") },
-                };
-              }
-              overridden = true;
-            }
-          }
-        }
-
-        const res = await tx.leaveRequest.updateMany({
-          where: { id: lr.id, status: "PENDING" },
-          data: {
-            status: data.decision,
-            reviewerId: admin.employeeId ?? null,
-            reviewedAt: new Date(),
-            reviewNotes: notes,
-          },
-        });
-        if (res.count !== 1)
-          return {
-            error: "That request was just changed by someone else. Refresh the page.",
-            errorCode: "businessErrors.leave.changed",
-          };
-        return {
-          row: {
-            id: lr.id,
-            employeeId: lr.employeeId,
-            status: data.decision,
-            totalDays: Number(lr.totalDays),
-            leaveType: lr.leaveType,
-            startDate: lr.startDate,
-            endDate: lr.endDate,
-          },
-          overridden,
-        };
-      },
+    const result = await db.$transaction(
+      (tx) =>
+        reviewLeaveInTransaction(tx, {
+          requestId: data.requestId,
+          decision: data.decision,
+          notes,
+          overrideBalance: data.overrideBalance,
+          reviewerId: admin.employeeId ?? null,
+        }),
       { isolationLevel: "Serializable" },
     );
     if ("error" in result)
@@ -397,21 +174,7 @@ export async function reviewLeave(
         employeeId: row.employeeId,
       },
     });
-    await notifyEmployees([row.employeeId], {
-      translationKey: "notificationTemplates.leaveDecision",
-      translationParams: {
-        leaveType: row.leaveType,
-        startDate: row.startDate.toISOString(),
-        endDate: row.endDate.toISOString(),
-        days: Number(row.totalDays),
-        status: data.decision,
-        note: notes ?? "",
-      },
-      type: "LEAVE",
-      title: `Leave request ${data.decision === "APPROVED" ? "approved" : "rejected"}`,
-      message: `Your ${row.leaveType.toLowerCase()} leave (${formatDateOnly(row.startDate)} to ${formatDateOnly(row.endDate)}, ${fmtDays(row.totalDays)}) was ${data.decision.toLowerCase()}.${notes ? ` Note: ${notes}` : ""}`,
-      link: "/dashboard/leave",
-    });
+    await notifyEmployees([row.employeeId], leaveDecisionNotification(row, data.decision, notes));
     revalidateLeave(row.employeeId);
     return ok({ id: row.id, status: row.status });
   } catch (err) {
@@ -433,91 +196,9 @@ export async function cancelLeaveRequest(
 ): Promise<ActionResult> {
   const user = await requireUser();
   try {
-    const isAdmin = user.role === "ADMIN";
     const note = reason?.trim() || null;
-
-    type TxResult =
-      | {
-          error: string;
-          errorCode?: string;
-          errorParams?: Record<string, string | number>;
-        }
-      | {
-          employeeId: string;
-          wasApproved: boolean;
-          leaveType: string;
-          startDate: Date;
-          endDate: Date;
-          byAdmin: boolean;
-        };
-    const result: TxResult = await db.$transaction(
-      async (tx): Promise<TxResult> => {
-        const lr = await tx.leaveRequest.findUnique({ where: { id } });
-        if (!lr)
-          return {
-            error: "That leave request no longer exists. Refresh the page and try again.",
-            errorCode: "businessErrors.leave.requestMissing",
-          };
-        const isOwner = lr.employeeId === user.employeeId;
-        if (!isOwner && !isAdmin) {
-          return {
-            error: "You can only cancel your own leave requests.",
-            errorCode: "businessErrors.leave.notOwner",
-          };
-        }
-        if (lr.status !== "PENDING" && lr.status !== "APPROVED") {
-          return {
-            error: `That request is already ${lr.status.toLowerCase()}. Refresh the page.`,
-            errorCode: "businessErrors.leave.requestState",
-            errorParams: { status: lr.status },
-          };
-        }
-        const wasApproved = lr.status === "APPROVED";
-
-        if (!isAdmin) {
-          if (user.accessLevel !== "FULL")
-            return { error: READ_ONLY_MESSAGE, errorCode: "common.readOnly" };
-          if (wasApproved && lr.startDate <= businessDateOnly()) {
-            return {
-              error:
-                "Approved leave that has already started cannot be cancelled. Contact an admin if you need an adjustment.",
-              errorCode: "businessErrors.leave.started",
-            };
-          }
-        } else if ((wasApproved || !isOwner) && !note) {
-          return {
-            error: "Enter a reason for cancelling this leave. The employee will see it.",
-            errorCode: "businessErrors.leave.cancelReason",
-          };
-        }
-
-        const res = await tx.leaveRequest.updateMany({
-          where: { id, status: lr.status },
-          data: {
-            status: "CANCELLED",
-            ...(isAdmin && !isOwner
-              ? {
-                  reviewerId: user.employeeId ?? null,
-                  reviewedAt: new Date(),
-                  reviewNotes: note,
-                }
-              : {}),
-          },
-        });
-        if (res.count !== 1)
-          return {
-            error: "That request was just changed by someone else. Refresh the page.",
-            errorCode: "businessErrors.leave.changed",
-          };
-        return {
-          employeeId: lr.employeeId,
-          wasApproved,
-          leaveType: lr.leaveType,
-          startDate: lr.startDate,
-          endDate: lr.endDate,
-          byAdmin: isAdmin && !isOwner,
-        };
-      },
+    const result = await db.$transaction(
+      (tx) => cancelLeaveInTransaction(tx, { id, note, user }),
       { isolationLevel: "Serializable" },
     );
     if ("error" in result)
@@ -534,19 +215,7 @@ export async function cancelLeaveRequest(
     });
     const range = `${formatDateOnly(result.startDate)} to ${formatDateOnly(result.endDate)}`;
     if (result.byAdmin) {
-      await notifyEmployees([result.employeeId], {
-        translationKey: "notificationTemplates.leaveCancelled",
-        translationParams: {
-          leaveType: result.leaveType,
-          startDate: result.startDate.toISOString(),
-          endDate: result.endDate.toISOString(),
-          note: note ?? "",
-        },
-        type: "LEAVE",
-        title: "Leave cancelled by an admin",
-        message: `Your ${result.leaveType.toLowerCase()} leave (${range}) was cancelled.${note ? ` Reason: ${note}` : ""}`,
-        link: "/dashboard/leave",
-      });
+      await notifyEmployees([result.employeeId], leaveCancelledNotification(result, note));
     } else if (result.wasApproved) {
       await notifyAdmins({
         type: "LEAVE",
@@ -579,38 +248,12 @@ export async function adjustLeaveBalance(
   const admin = await requireAdmin();
   try {
     const data = adjustSchema.parse(input);
-    const days = Math.round(data.days * 10) / 10;
-    if (days === 0)
-      return fail(
-        "Enter a non-zero number of days (use a minus sign to deduct).",
-        "errors.leave.enterANonzeroNumberOfDays_e5af1",
-      );
-    if (Math.abs(days) > 365)
-      return fail(
-        "That adjustment is too large.",
-        "errors.leave.thatAdjustmentIsTooLarge_5e3aa",
-      );
+    const checked = validateLeaveAdjustmentDays(data.days);
+    if ("error" in checked) return fail(checked.error, checked.errorCode);
+    const adjustment = { ...data, days: checked.days };
 
-    const employee = await db.employee.findUnique({
-      where: { id: data.employeeId },
-      select: { id: true, name: true },
-    });
-    if (!employee)
-      return fail(
-        "That employee no longer exists. Refresh the page.",
-        "errors.leave.thatEmployeeNoLongerExistsRefresh_a4033",
-      );
-
-    const row = await db.leaveAdjustment.create({
-      data: {
-        employeeId: data.employeeId,
-        year: data.year,
-        leaveType: data.leaveType,
-        days,
-        reason: data.reason,
-        createdById: admin.id,
-      },
-    });
+    const row = await createLeaveAdjustment(db, adjustment, admin.id);
+    if ("error" in row) return fail(row.error, row.errorCode);
     await audit({
       action: "leave.adjust",
       resource: `LeaveAdjustment:${row.id}`,
@@ -618,23 +261,11 @@ export async function adjustLeaveBalance(
         employeeId: data.employeeId,
         year: data.year,
         leaveType: data.leaveType,
-        days,
+        days: checked.days,
         reason: data.reason,
       },
     });
-    await notifyEmployees([data.employeeId], {
-      translationKey: "notificationTemplates.leaveAdjusted",
-      translationParams: {
-        leaveType: data.leaveType,
-        year: data.year,
-        days,
-        note: data.reason,
-      },
-      type: "LEAVE",
-      title: "Leave balance adjusted",
-      message: `Your ${data.leaveType.toLowerCase()} leave balance for ${data.year} was adjusted by ${days > 0 ? "+" : ""}${days} day(s). Reason: ${data.reason}`,
-      link: "/dashboard/leave",
-    });
+    await notifyEmployees([data.employeeId], leaveAdjustedNotification(adjustment));
     revalidateLeave(data.employeeId);
     return ok();
   } catch (err) {

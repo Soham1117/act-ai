@@ -7,57 +7,26 @@ import { requireAdmin, requireWritableUser, ReadOnlyAccountError } from "@/lib/a
 import { READ_ONLY_MESSAGE } from "@/lib/access";
 import { uploadFile, deleteFile } from "@/lib/storage";
 import { audit } from "@/lib/audit";
+import { reopenedReimbursementNotification, reopenReimbursementInTransaction } from "@/server/reimbursement-reopen";
 import { validateUpload } from "@/lib/upload-validation";
 import { notifyAdmins, notifyEmployees } from "@/lib/notify";
-import { businessDateOnly, formatCurrency } from "@/lib/format";
+import { MAX_RECEIPTS } from "@/lib/reimbursement";
+import { reviewReimbursementInTransaction, reimbursementReviewNotification, ReimbursementReviewError } from "@/server/reimbursement-review";
 import {
-  MAX_RECEIPTS,
-  MAX_REIMBURSEMENT_AMOUNT,
-  canReopen,
-  canTransition,
-  validateClaimAmount,
-  validatePaidAmount,
-  type ReimbursementStatus,
-} from "@/lib/reimbursement";
+  createReimbursementInTransaction,
+  reimbursementClaimSchema,
+  reimbursementSubmittedNotification,
+  validateReimbursementClaim,
+} from "@/server/reimbursement-submit";
 import { ok, fail, failFromUnknown, type ActionResult } from "@/lib/action-result";
-
-const submitSchema = z.object({
-  title: z.string().trim().min(2).max(100),
-  category: z.enum([
-    "TRAVEL",
-    "MEALS",
-    "OFFICE_SUPPLIES",
-    "TRAINING",
-    "EQUIPMENT",
-    "MEDICAL",
-    "FUEL",
-    "ACCOMMODATION",
-    "OTHER",
-  ]),
-  amount: z.coerce.number(),
-  currency: z.string().length(3).default("USD"),
-  description: z.string().trim().min(2).max(500),
-  expenseDate: z.string().regex(/^\d{4}-\d{2}-\d{2}$/, "Enter a valid expense date"),
-  priority: z.enum(["LOW", "MEDIUM", "HIGH", "URGENT"]).default("MEDIUM"),
-});
 
 function revalidateAll() {
   revalidatePath("/dashboard/reimbursements");
   revalidatePath("/admin/reimbursements");
 }
 
-class ReimbursementActionError extends Error {
-  constructor(
-    message: string,
-    readonly errorCode?: string,
-    readonly errorParams?: Record<string, string | number>,
-  ) {
-    super(message);
-  }
-}
-
 export async function submitReimbursement(
-  input: z.input<typeof submitSchema>,
+  input: z.input<typeof reimbursementClaimSchema>,
   receipts: { name: string; type: string; size: number; bytes: ArrayBuffer }[] = [],
 ): Promise<ActionResult<{ id: string; status: string }>> {
   const uploadedKeys: string[] = [];
@@ -69,25 +38,12 @@ export async function submitReimbursement(
         "errors.reimbursements.yourAccountHasNoEmployeeProfile_5421b",
       );
     }
-    const data = submitSchema.parse(input);
+    const data = reimbursementClaimSchema.parse(input);
 
-    const amountCheck = validateClaimAmount(data.amount);
-    if (!amountCheck.ok)
-      return fail(amountCheck.error, "businessErrors.reimbursement.amount", {
-        limit: MAX_REIMBURSEMENT_AMOUNT.toLocaleString("en-US"),
-      });
-
-    const expenseDate = new Date(`${data.expenseDate}T00:00:00.000Z`);
-    if (Number.isNaN(expenseDate.getTime()))
-      return fail(
-        "Enter a valid expense date.",
-        "errors.reimbursements.enterAValidExpenseDate_93621",
-      );
-    if (expenseDate > businessDateOnly())
-      return fail(
-        "The expense date can't be in the future.",
-        "errors.reimbursements.theExpenseDateCantBeIn_1ddc7",
-      );
+    const checked = validateReimbursementClaim(data);
+    if ("error" in checked)
+      return fail(checked.error, checked.errorCode, checked.errorParams);
+    const { expenseDate } = checked;
 
     if (receipts.length > MAX_RECEIPTS) {
       return fail(
@@ -135,42 +91,21 @@ export async function submitReimbursement(
       });
     }
 
-    const created = await db.$transaction(async (tx) => {
-      const r = await tx.reimbursement.create({
-        data: {
-          employeeId: user.employeeId!,
-          title: data.title,
-          category: data.category,
-          amount: data.amount,
-          currency: data.currency,
-          description: data.description,
-          expenseDate,
-          priority: data.priority,
-          receipts: uploaded.length > 0 ? { create: uploaded } : undefined,
-        },
-      });
-      await tx.reimbursementStatusHistory.create({
-        data: {
-          reimbursementId: r.id,
-          status: "PENDING",
-          note: "Submitted",
-          updatedById: user.employeeId,
-        },
-      });
-      return r;
-    });
+    const created = await db.$transaction((tx) =>
+      createReimbursementInTransaction(tx, {
+        employeeId: user.employeeId!,
+        data,
+        expenseDate,
+        receipts: uploaded,
+      }),
+    );
 
     await audit({
       action: "reimbursement.submit",
       resource: `Reimbursement:${created.id}`,
       diff: { amount: data.amount, category: data.category, receipts: uploaded.length },
     });
-    await notifyAdmins({
-      type: "REIMBURSEMENT",
-      title: "New reimbursement claim",
-      message: `${user.name ?? "An employee"} submitted "${data.title}" for ${formatCurrency(data.amount, data.currency)}.`,
-      link: "/admin/reimbursements",
-    });
+    await notifyAdmins(reimbursementSubmittedNotification(user.name ?? "An employee", data));
     revalidateAll();
     return ok({ id: created.id, status: created.status });
   } catch (err) {
@@ -190,13 +125,6 @@ const reviewSchema = z.object({
   paidAmount: z.coerce.number().optional(),
 });
 
-const DECISION_COPY: Record<string, string> = {
-  UNDER_REVIEW: "is now under review",
-  APPROVED: "was approved",
-  REJECTED: "was rejected",
-  PAID: "was marked paid",
-};
-
 export async function reviewReimbursement(
   input: z.input<typeof reviewSchema>,
 ): Promise<ActionResult<{ id: string; status: string }>> {
@@ -211,62 +139,15 @@ export async function reviewReimbursement(
       );
     }
 
-    const result = await db.$transaction(async (tx) => {
-      const current = await tx.reimbursement.findUnique({
-        where: { id: data.reimbursementId },
-      });
-      if (!current)
-        throw new Error("That claim no longer exists. Refresh the page and try again.");
-
-      const from = current.status as ReimbursementStatus;
-      if (!canTransition(from, data.status)) {
-        throw new Error(
-          from === "PAID" || from === "REJECTED"
-            ? `This claim is already ${from.toLowerCase()} and can't be changed.`
-            : `${/^[aeiou]/i.test(from) ? "An" : "A"} ${from.replace("_", " ").toLowerCase()} claim can't be moved to ${data.status.replace("_", " ").toLowerCase()}. Refresh the page.`,
-        );
-      }
-
-      let paidAmount: number | undefined;
-      if (data.status === "PAID") {
-        const amount = Number(current.amount);
-        paidAmount = data.paidAmount ?? amount;
-        const paidCheck = validatePaidAmount(paidAmount, amount, data.note);
-        if (!paidCheck.ok)
-          throw new ReimbursementActionError(
-            paidCheck.error,
-            "businessErrors.reimbursement.paidAmount",
-            { message: paidCheck.error },
-          );
-      }
-
-      const now = new Date();
-      // Guard against a concurrent review: only update if still in `from`.
-      const res = await tx.reimbursement.updateMany({
-        where: { id: current.id, status: from },
-        data: {
-          status: data.status,
-          reviewerId: admin.employeeId ?? undefined,
-          reviewedAt: now,
-          reviewNotes: data.note || undefined,
-          approvalDate: data.status === "APPROVED" ? now : undefined,
-          paidDate: data.status === "PAID" ? now : undefined,
-          paidAmount: data.status === "PAID" ? paidAmount : undefined,
-        },
-      });
-      if (res.count === 0) {
-        throw new Error("Someone else just reviewed this claim. Refresh the page.");
-      }
-      await tx.reimbursementStatusHistory.create({
-        data: {
-          reimbursementId: current.id,
-          status: data.status,
-          note: data.note ?? null,
-          updatedById: admin.employeeId ?? null,
-        },
-      });
-      return { current, from, paidAmount };
-    });
+    const result = await db.$transaction((tx) =>
+      reviewReimbursementInTransaction(tx, {
+        id: data.reimbursementId,
+        status: data.status,
+        note: data.note,
+        paidAmount: data.paidAmount,
+        reviewerId: admin.employeeId ?? null,
+      }),
+    );
 
     await audit({
       action: `reimbursement.${data.status.toLowerCase()}`,
@@ -280,35 +161,15 @@ export async function reviewReimbursement(
     });
 
     const r = result.current;
-    let message = `Your claim "${r.title}" ${DECISION_COPY[data.status]}.`;
-    if (data.status === "REJECTED") message += ` Reason: ${data.note}`;
-    if (data.status === "PAID" && result.paidAmount !== undefined) {
-      message = `Your claim "${r.title}" was paid (${formatCurrency(result.paidAmount, r.currency)}).`;
-      if (data.note) message += ` Note: ${data.note}`;
-    }
-    await notifyEmployees([r.employeeId], {
-      translationKey:
-        data.status === "PAID"
-          ? "notificationTemplates.reimbursementPaid"
-          : "notificationTemplates.reimbursementStatus",
-      translationParams: {
-        title: r.title,
-        status: data.status,
-        note: data.note ?? "",
-        amount: Number(result.paidAmount ?? r.amount),
-        currency: r.currency,
-      },
-      type: "REIMBURSEMENT",
-      title: `Reimbursement ${data.status.replace("_", " ").toLowerCase()}`,
-      message,
-      link: "/dashboard/reimbursements",
-      priority: data.status === "REJECTED" ? "HIGH" : "MEDIUM",
-    });
+    await notifyEmployees(
+      [r.employeeId],
+      reimbursementReviewNotification(r, data.status, data.note, result.paidAmount),
+    );
 
     revalidateAll();
     return ok({ id: r.id, status: data.status });
   } catch (err) {
-    if (err instanceof ReimbursementActionError)
+    if (err instanceof ReimbursementReviewError)
       return fail(err.message, err.errorCode, err.errorParams);
     return failFromUnknown(err);
   }
@@ -322,52 +183,17 @@ export async function reopenReimbursement(input: {
   const admin = await requireAdmin();
   try {
     const note = input.note?.trim() || undefined;
-    const result = await db.$transaction(async (tx) => {
-      const current = await tx.reimbursement.findUnique({
-        where: { id: input.reimbursementId },
-      });
-      if (!current)
-        throw new Error("That claim no longer exists. Refresh the page and try again.");
-      if (!canReopen(current.status as ReimbursementStatus)) {
-        throw new Error("Only a rejected claim can be reopened.");
-      }
-      const res = await tx.reimbursement.updateMany({
-        where: { id: current.id, status: "REJECTED" },
-        data: {
-          status: "PENDING",
-          reviewerId: null,
-          reviewedAt: null,
-          reviewNotes: null,
-          approvalDate: null,
-        },
-      });
-      if (res.count === 0)
-        throw new Error(
-          "This claim changed while you were reopening it. Refresh the page.",
-        );
-      await tx.reimbursementStatusHistory.create({
-        data: {
-          reimbursementId: current.id,
-          status: "PENDING",
-          note: note ? `Reopened: ${note}` : "Reopened",
-          updatedById: admin.employeeId ?? null,
-        },
-      });
-      return current;
-    });
+    const result = await db.$transaction((tx) => reopenReimbursementInTransaction(tx, {
+      id: input.reimbursementId,
+      reviewerId: admin.employeeId ?? null,
+      note,
+    }));
     await audit({
       action: "reimbursement.reopen",
       resource: `Reimbursement:${input.reimbursementId}`,
       diff: { note },
     });
-    await notifyEmployees([result.employeeId], {
-      translationKey: "notificationTemplates.reimbursementReopened",
-      translationParams: { title: result.title },
-      type: "REIMBURSEMENT",
-      title: "Reimbursement reopened",
-      message: `Your rejected claim "${result.title}" was reopened for review.`,
-      link: "/dashboard/reimbursements",
-    });
+    await notifyEmployees([result.employeeId], reopenedReimbursementNotification(result.title));
     revalidateAll();
     return ok({ id: result.id });
   } catch (err) {

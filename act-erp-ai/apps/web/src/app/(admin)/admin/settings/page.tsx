@@ -78,6 +78,7 @@ export default async function AdminSettingsPage() {
             <CardDescription>Workspace controls.</CardDescription>
           </CardHeader>
           <CardContent className="space-y-1.5">
+            <SettingsLink href="/admin/settings/hermes" icon={<Activity className="h-3.5 w-3.5" />} label="Hermes activity" />
             <SettingsLink href="/admin/kiosks" icon={<LayoutGrid className="h-3.5 w-3.5" />} label="Kiosks" />
             <SettingsLink href="/admin/onboarding" icon={<Shield className="h-3.5 w-3.5" />} label="Onboarding invites" />
             <SettingsLink href="/admin/job-codes" icon={<Activity className="h-3.5 w-3.5" />} label="Job codes" />

@@ -4,6 +4,7 @@ import { z } from "zod";
 import { db } from "@/lib/db";
 import { requireAdmin } from "@/lib/auth";
 import { audit } from "@/lib/audit";
+import { savePayrollNoteInTransaction } from "@/server/payroll-note-save";
 import { ok, fail, failFromUnknown, type ActionResult } from "@/lib/action-result";
 
 export type PayrollNoteRow = { employeeId: string; employeeName: string; note: string };
@@ -37,31 +38,8 @@ export async function savePayrollNote(
   try {
     const { periodId, employeeId } = keySchema.parse(input);
     const note = z.string().trim().max(500).parse(input.note);
-    const period = await periodOf(periodId);
-    if (!period) return fail("That pay period no longer exists.");
-    if (!note) {
-      await db.payrollPeriodNote.deleteMany({
-        where: { employeeId, periodStart: period.payPeriodStart, periodEnd: period.payPeriodEnd },
-      });
-    } else {
-      await db.payrollPeriodNote.upsert({
-        where: {
-          employeeId_periodStart_periodEnd: {
-            employeeId,
-            periodStart: period.payPeriodStart,
-            periodEnd: period.payPeriodEnd,
-          },
-        },
-        create: {
-          employeeId,
-          periodStart: period.payPeriodStart,
-          periodEnd: period.payPeriodEnd,
-          note,
-          updatedById: admin.id,
-        },
-        update: { note, updatedById: admin.id },
-      });
-    }
+    const saved = await db.$transaction((tx) => savePayrollNoteInTransaction(tx, { periodId, employeeId, note, actorId: admin.id }));
+    if (!saved.ok) return saved;
     await audit({
       action: "payroll.period_note",
       resource: `PayrollCalendar:${periodId}`,

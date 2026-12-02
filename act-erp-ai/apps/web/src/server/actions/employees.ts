@@ -37,7 +37,8 @@ import {
 import { TERMINATION_GRACE_DAYS } from "@/lib/access";
 import { env } from "@/lib/env";
 import { DEFAULT_KIOSK_PIN } from "@/lib/kiosk-pin";
-import { closeOpenEntry, revalidateTimePages, withEmployeeLock } from "@/server/time-core";
+import { revalidateTimePages, withEmployeeLock } from "@/server/time-core";
+import { applyEmployeeActiveInTx, applyEmploymentStatusInTx, changeUserRoleInTx } from "@/server/employee-status";
 
 /* -------------------------------------------------------------------------- */
 /* Create                                                                     */
@@ -491,88 +492,30 @@ export async function setEmploymentStatus(
     // Runtime validation keeps crafted Server Action requests from bypassing
     // the dedicated inactive transition (shift closure and admin protection).
     status = z.enum(["ACTIVE", "ON_LEAVE", "TERMINATED"]).parse(status);
-    const emp = await db.employee.findUnique({
-      where: { id: employeeId },
-      select: {
-        id: true,
-        userId: true,
-        name: true,
-        employmentStatus: true,
-        terminationDate: true,
-      },
-    });
-    if (!emp) return fail("That employee was not found. Refresh the page and try again.", "errors.employees.thatEmployeeWasNotFoundRefresh_88e26");
-
-    if (emp.employmentStatus === "PENDING_REVIEW" && status !== "TERMINATED") {
-      return fail("This hire is awaiting review. Use Approve to activate the account.", "errors.employees.thisHireIsAwaitingReviewUse_969db");
-    }
-    if (emp.employmentStatus === status && status !== "TERMINATED") {
-      return ok({ id: emp.id });
-    }
-
-    const data: Prisma.EmployeeUncheckedUpdateInput = { employmentStatus: status };
-    let terminationDate: Date | null = null;
-    const reason = opts.reason?.trim() || null;
-
-    if (status === "TERMINATED") {
-      if (emp.userId === admin.id) return fail("You can't terminate your own account.", "errors.employees.youCantTerminateYourOwnAccount_2d6aa");
-      const c = checkTerminationDate(opts.terminationDate || todayDateString());
-      if (!c.ok) return fail(c.error);
-      terminationDate = c.date;
-      data.terminationDate = terminationDate;
-      data.terminationReason = reason;
-    } else {
-      data.terminationDate = null;
-      data.terminationReason = null;
-    }
-
-    const updated = await withEmployeeLock(employeeId, async (tx) => {
-      const employee = await tx.employee.update({ where: { id: employeeId }, data });
-      // Serialize all status transitions with punches and inactive changes.
-      // Termination and session revocation remain one atomic unit.
-      if (status === "TERMINATED") {
-        await tx.user.update({
-          where: { id: emp.userId },
-          data: { tokenVersion: { increment: 1 } },
-        });
-      }
-      return employee;
-    });
+    // Serialize all status transitions with punches and inactive changes.
+    const result = await withEmployeeLock(employeeId, (tx) =>
+      applyEmploymentStatusInTx(tx, { employeeId, status, ...opts, actorUserId: admin.id }),
+    );
+    if ("error" in result) return fail(result.error, result.key);
+    if (result.unchanged) return ok({ id: result.id });
 
     await audit({
       action: "employee.status_change",
       resource: `Employee:${employeeId}`,
       diff: {
-        name: emp.name,
-        from: emp.employmentStatus,
+        name: result.name,
+        from: result.from,
         to: status,
-        terminationDate: terminationDate?.toISOString().slice(0, 10) ?? null,
-        reason,
+        terminationDate: result.terminationDate?.toISOString().slice(0, 10) ?? null,
+        reason: result.reason,
       },
     });
+    if (result.notice) await notifyEmployees([employeeId], result.notice);
 
-    if (status === "TERMINATED" && terminationDate) {
-      await notifyEmployees([employeeId], {
-      translationKey: "notificationTemplates.employmentEnded",
-      translationParams: { endDate: readOnlyUntil(terminationDate).toISOString() },
-        type: "SYSTEM",
-        title: "Your employment has ended",
-        message: `Your account is read-only until ${accessEndText(terminationDate)} so you can still view your pay stubs and documents. After that you will no longer be able to sign in.`,
-        priority: "HIGH",
-      });
-    } else if (emp.employmentStatus === "TERMINATED") {
-      await notifyEmployees([employeeId], {
-      translationKey: "notificationTemplates.accountReactivated",
-      translationParams: {},
-        type: "SYSTEM",
-        title: "Your account was reactivated",
-        message: "Your account has full access again.",
-      });
-    }
 
     revalidatePath("/admin/employees");
     revalidatePath(`/admin/employees/${employeeId}`);
-    return ok({ id: updated.id });
+    return ok({ id: result.id });
   } catch (err) {
     return failFromUnknown(err);
   }
@@ -587,36 +530,9 @@ export async function setEmployeeActive(
   try {
     const active = z.boolean().parse(isActive);
     const status = active ? "ACTIVE" : "INACTIVE";
-    const result = await withEmployeeLock(employeeId, async (tx) => {
-      const employee = await tx.employee.findUnique({
-        where: { id: employeeId },
-        select: { id: true, userId: true, name: true, employmentStatus: true, user: { select: { role: true } } },
-      });
-      if (!employee) return { error: "That employee was not found. Refresh the page." };
-      if (employee.employmentStatus === "PENDING_REVIEW") {
-        return { error: "This hire is awaiting review. Use Approve to activate the account." };
-      }
-      if (employee.employmentStatus === "TERMINATED") {
-        return { error: "Reactivate the terminated employee before changing active status." };
-      }
-      if (!active && (employee.userId === admin.id || employee.user.role === "ADMIN")) {
-        return { error: "Admin accounts cannot be made inactive. Remove their admin role first." };
-      }
-      if (employee.employmentStatus === status) return { employee, changed: false, closedIds: [] };
-      const open = active ? [] : await tx.timeEntry.findMany({
-        where: { employeeId, status: { in: ["ACTIVE", "ON_BREAK"] } },
-        include: { breaks: true },
-      });
-      const now = new Date();
-      for (const entry of open) {
-        await closeOpenEntry(tx, entry, now, {
-          lastEditedById: admin.id,
-          editReason: "Clocked out because the employee was made inactive by an admin.",
-        });
-      }
-      await tx.employee.update({ where: { id: employeeId }, data: { employmentStatus: status } });
-      return { employee, changed: true, closedIds: open.map((entry) => entry.id) };
-    });
+    const result = await withEmployeeLock(employeeId, (tx) =>
+      applyEmployeeActiveInTx(tx, { employeeId, active, actorUserId: admin.id, editorId: admin.id }),
+    );
     if ("error" in result) return fail(result.error!);
     if (result.changed) {
       await audit({
@@ -723,73 +639,18 @@ export async function setUserRole(
 ): Promise<ActionResult> {
   const admin = await requireAdmin();
   try {
-    const emp = await db.employee.findUnique({
-      where: { id: employeeId },
-      select: {
-        id: true,
-        name: true,
-        employmentStatus: true,
-        userId: true,
-        user: { select: { role: true } },
-      },
-    });
-    if (!emp) return fail("That employee was not found. Refresh the page and try again.", "errors.employees.thatEmployeeWasNotFoundRefresh_88e26");
-    if (emp.userId === admin.id) {
-      return fail("You can't change your own role. Ask another admin.", "errors.employees.youCantChangeYourOwnRole_373f4");
-    }
-    if (emp.user.role === role) return ok();
-
-    if (role === "ADMIN") {
-      if (emp.employmentStatus !== "ACTIVE" && emp.employmentStatus !== "ON_LEAVE") {
-        return fail("Only active employees can be made admins.", "errors.employees.onlyActiveEmployeesCanBeMade_ddbe6");
-      }
-    }
-
-    const changed = await db.$transaction(async (tx) => {
-      // Serialize every role transition around the global admin invariant.
-      // A transaction-scoped advisory lock is released automatically on
-      // commit/rollback, so concurrent demotions must recount one at a time.
-      await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext('act-admin-role-invariant'))`;
-
-      const current = await tx.user.findUnique({
-        where: { id: emp.userId },
-        select: { role: true },
-      });
-      if (!current) return { ok: false as const, error: "That user's account no longer exists." };
-      if (current.role === role) return { ok: true as const, from: current.role, changed: false };
-
-      if (role === "EMPLOYEE") {
-        const admins = await tx.user.count({ where: { role: "ADMIN" } });
-        if (admins <= 1) {
-          return {
-            ok: false as const,
-            error: "You can't remove the last admin. Promote another active employee first.",
-          };
-        }
-      }
-
-      await tx.user.update({
-        where: { id: emp.userId },
-        // Role change and session revocation commit as one write.
-        data: { role, tokenVersion: { increment: 1 } },
-      });
-      return { ok: true as const, from: current.role, changed: true };
-    });
-    if (!changed.ok) return fail(changed.error);
+    const changed = await db.$transaction((tx) =>
+      changeUserRoleInTx(tx, { employeeId, role, actorUserId: admin.id }),
+    );
+    if ("error" in changed) return fail(changed.error, changed.key);
     if (!changed.changed) return ok();
 
     await audit({
       action: "employee.role_change",
       resource: `Employee:${employeeId}`,
-      diff: { name: emp.name, from: changed.from, to: role },
+      diff: { name: changed.name, from: changed.from, to: role },
     });
-    await notifyEmployees([employeeId], {
-      translationKey: role === "ADMIN" ? "notificationTemplates.roleAdmin" : "notificationTemplates.roleEmployee",
-      translationParams: {},
-      type: "SYSTEM",
-      title: role === "ADMIN" ? "You are now an admin" : "Your admin access was removed",
-      message: "Sign in again for the change to take effect.",
-    });
+    await notifyEmployees([employeeId], changed.notice);
     revalidatePath(`/admin/employees/${employeeId}`);
     revalidatePath("/admin/employees");
     return ok();

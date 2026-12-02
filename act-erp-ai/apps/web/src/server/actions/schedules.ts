@@ -12,116 +12,18 @@ import { parseDateOnly } from "@/lib/time-rules";
 import {
   dayDiff,
   formatShiftRange,
-  isValidTime,
   shiftDateTimes,
-  shiftEndDate,
   shiftsOverlap,
   isOvernight,
 } from "@/lib/schedule-rules";
 
-const dateRe = /^\d{4}-\d{2}-\d{2}$/;
-const timeRe = /^\d{2}:\d{2}$/;
+import {
+  dateRe, timeRe, scheduleSchema, ds, checkTimes, checkJobCode,
+  loadNeighbors, leaveWarnings, lockScheduleEmployees, insertValidatedSchedule, newShiftNotification,
+} from "@/server/schedule-create";
 
-const OVERLAP_MESSAGE =
-  "This shift overlaps an existing shift (shifts that run past midnight count into the next day). Pick a different time window or edit the other shift first.";
-
-const scheduleSchema = z.object({
-  employeeId: z.string().min(1),
-  date: z.string().regex(dateRe),
-  jobCode: z.string().trim().min(1, "Enter a job code."),
-  startTime: z.string().regex(timeRe),
-  endTime: z.string().regex(timeRe),
-  notes: z.string().max(2000).optional(),
-});
-
-type ShiftRow = { id: string; employeeId: string; date: string; startTime: string; endTime: string };
-
-function ds(d: Date) {
-  return d.toISOString().slice(0, 10);
-}
-
-function addDays(dateStr: string, n: number) {
-  const d = parseDateOnly(dateStr)!;
-  return new Date(d.getTime() + n * 86_400_000);
-}
-
-function checkTimes(date: string, startTime: string, endTime: string): string | null {
-  if (!parseDateOnly(date)) return "That date isn't valid.";
-  if (!isValidTime(startTime) || !isValidTime(endTime)) return "Enter valid start and end times.";
-  if (startTime === endTime) {
-    return "Start and end time can't be the same. For an overnight shift, set the end earlier than the start (for example 10:00 PM to 6:00 AM).";
-  }
-  return null;
-}
-
-async function checkJobCode(code: string): Promise<string | null> {
-  const jc = await db.jobCode.findUnique({ where: { code } });
-  if (!jc) return `Job code ${code} doesn't exist. Pick an existing job code.`;
-  if (!jc.isActive) return `Job code ${code} is inactive. Pick an active job code.`;
-  return null;
-}
-
-async function loadNeighbors(
-  client: Pick<typeof db, "schedule">,
-  employeeIds: string[],
-  minDate: string,
-  maxDate: string,
-  excludeId?: string,
-): Promise<ShiftRow[]> {
-  const rows = await client.schedule.findMany({
-    where: {
-      employeeId: { in: employeeIds },
-      date: { gte: addDays(minDate, -1), lte: addDays(maxDate, 1) },
-      ...(excludeId ? { id: { not: excludeId } } : {}),
-    },
-    select: { id: true, employeeId: true, date: true, startTime: true, endTime: true },
-  });
-  return rows.map((r) => ({ ...r, date: ds(r.date) }));
-}
-
-/** Approved leave overlapping any of the given shifts -> human warnings (non-blocking). */
-async function leaveWarnings(
-  shifts: { employeeId: string; date: string; startTime: string; endTime: string }[],
-): Promise<string[]> {
-  if (shifts.length === 0) return [];
-  const employeeIds = [...new Set(shifts.map((s) => s.employeeId))];
-  const dates = shifts.map((s) => s.date).sort();
-  const from = parseDateOnly(dates[0]!)!;
-  const to = addDays(dates[dates.length - 1]!, 1);
-  const leaves = await db.leaveRequest.findMany({
-    where: {
-      employeeId: { in: employeeIds },
-      status: "APPROVED",
-      startDate: { lte: to },
-      endDate: { gte: from },
-    },
-    select: {
-      employeeId: true,
-      leaveType: true,
-      startDate: true,
-      endDate: true,
-      employee: { select: { name: true } },
-    },
-  });
-  const warnings: string[] = [];
-  for (const s of shifts) {
-    const end = shiftEndDate(s.date, s.startTime, s.endTime);
-    for (const l of leaves) {
-      if (l.employeeId !== s.employeeId) continue;
-      if (ds(l.startDate) <= end && ds(l.endDate) >= s.date) {
-        warnings.push(
-          `${l.employee.name} has approved ${String(l.leaveType).toLowerCase().replace(/_/g, " ")} leave (${formatDateOnly(l.startDate)} to ${formatDateOnly(l.endDate)}) overlapping ${formatDateOnly(parseDateOnly(s.date))}.`,
-        );
-        break;
-      }
-    }
-  }
-  if (warnings.length > 6) {
-    const extra = warnings.length - 5;
-    return [...warnings.slice(0, 5), `...and ${extra} more shifts overlap approved leave.`];
-  }
-  return warnings;
-}
+import { deleteScheduleInTransaction, shiftCancelledNotification } from "@/server/schedule-delete";
+import { shiftChangeNotification, updateScheduleSchema, updateValidatedSchedule } from "@/server/schedule-update";
 
 function revalidateSchedules() {
   revalidatePath("/admin/schedules");
@@ -138,48 +40,21 @@ export async function createSchedule(
   const admin = await requireAdmin();
   try {
     const data = scheduleSchema.parse(input);
-    const jobCode = data.jobCode.toUpperCase();
-    const timeErr = checkTimes(data.date, data.startTime, data.endTime);
-    if (timeErr) return fail(timeErr);
-    const jcErr = await checkJobCode(jobCode);
-    if (jcErr) return fail(jcErr);
-
-    const employee = await db.employee.findUnique({
-      where: { id: data.employeeId },
-      select: { id: true, name: true, employmentStatus: true },
-    });
-    if (!employee) return fail("That employee no longer exists.");
-    if (employee.employmentStatus !== "ACTIVE") {
-      return fail(`${employee.name} isn't an active employee, so they can't be scheduled.`);
-    }
-
-    const neighbors = await loadNeighbors(db, [employee.id], data.date, data.date);
-    if (neighbors.some((n) => shiftsOverlap(data, n))) return fail(OVERLAP_MESSAGE);
-
-    const created = await db.schedule.create({
-      data: {
-        employeeId: employee.id,
-        date: parseDateOnly(data.date)!,
-        jobCode,
-        startTime: data.startTime,
-        endTime: data.endTime,
-        notes: data.notes?.trim() ? data.notes.trim() : null,
-        createdById: admin.id,
-      },
-    });
-    const warnings = await leaveWarnings([{ ...data, employeeId: employee.id }]);
+    const result = await db.$transaction(async (tx) => {
+      await lockScheduleEmployees(tx, [data.employeeId]);
+      return insertValidatedSchedule(tx, data, admin.id);
+    }, { isolationLevel: "ReadCommitted" });
+    if (!result.ok) return fail(result.error);
+    const { created, jobCode } = result;
+    const warnings = await leaveWarnings([{ ...data, employeeId: created.employeeId }]);
 
     await audit({
       action: "schedule.create",
       resource: `Schedule:${created.id}`,
-      diff: { employeeId: employee.id, date: data.date, startTime: data.startTime, endTime: data.endTime, jobCode },
+      diff: { employeeId: created.employeeId, date: data.date, startTime: data.startTime, endTime: data.endTime, jobCode },
     });
-    await notifyEmployees([employee.id], {
-      type: "SCHEDULE",
-      title: "New shift scheduled",
-      message: `${formatDateOnly(created.date)}, ${formatShiftRange(data.startTime, data.endTime)} (${jobCode}).`,
-      link: "/dashboard/schedule",
-    });
+    await notifyEmployees([created.employeeId], newShiftNotification(created));
+
     revalidateSchedules();
     return ok({ id: created.id, warnings });
   } catch (err) {
@@ -191,68 +66,22 @@ export async function createSchedule(
 // Update
 // ──────────────────────────────────────────────────────────────────────
 
-const updateSchema = z.object({
-  id: z.string().min(1),
-  date: z.string().regex(dateRe).optional(),
-  jobCode: z.string().trim().min(1).optional(),
-  startTime: z.string().regex(timeRe).optional(),
-  endTime: z.string().regex(timeRe).optional(),
-  notes: z.string().max(2000).optional().nullable(),
-});
-
 export async function updateSchedule(
-  input: z.infer<typeof updateSchema>,
+  input: z.infer<typeof updateScheduleSchema>,
 ): Promise<ActionResult<{ id: string; warnings: string[] }>> {
   await requireAdmin();
   try {
-    const data = updateSchema.parse(input);
-    const existing = await db.schedule.findUnique({
-      where: { id: data.id },
-      include: { employee: { select: { id: true, name: true, employmentStatus: true } } },
-    });
-    if (!existing) {
-      return fail("That shift no longer exists. Refresh the page and try again.");
-    }
-    if (existing.employee.employmentStatus !== "ACTIVE") {
-      return fail(
-        `${existing.employee.name} isn't an active employee, so their shifts can't be edited. Delete the shift instead.`,
-      );
-    }
-
-    const next = {
-      date: data.date ?? ds(existing.date),
-      startTime: data.startTime ?? existing.startTime,
-      endTime: data.endTime ?? existing.endTime,
-      jobCode: (data.jobCode ?? existing.jobCode).toUpperCase(),
-    };
-    const timeErr = checkTimes(next.date, next.startTime, next.endTime);
-    if (timeErr) return fail(timeErr);
-    if (next.jobCode !== existing.jobCode) {
-      const jcErr = await checkJobCode(next.jobCode);
-      if (jcErr) return fail(jcErr);
-    }
-
-    const neighbors = await loadNeighbors(db, [existing.employeeId], next.date, next.date, existing.id);
-    if (neighbors.some((n) => shiftsOverlap(next, n))) return fail(OVERLAP_MESSAGE);
-
-    const updated = await db.schedule.update({
-      where: { id: data.id },
-      data: {
-        date: parseDateOnly(next.date)!,
-        startTime: next.startTime,
-        endTime: next.endTime,
-        jobCode: next.jobCode,
-        notes:
-          data.notes === undefined ? existing.notes : data.notes?.trim() ? data.notes.trim() : null,
-      },
-    });
+    const data = updateScheduleSchema.parse(input);
+    const current = await db.schedule.findUnique({ where: { id: data.id }, select: { employeeId: true } });
+    if (!current) return fail("That shift no longer exists. Refresh the page and try again.");
+    const result = await db.$transaction(async (tx) => {
+      await lockScheduleEmployees(tx, [current.employeeId]);
+      return updateValidatedSchedule(tx, data);
+    }, { isolationLevel: "ReadCommitted" });
+    if ("error" in result) return fail(result.error ?? "Couldn't edit the shift.");
+    const { existing, next, updated } = result;
     const warnings = await leaveWarnings([{ employeeId: existing.employeeId, ...next }]);
 
-    const changed =
-      next.date !== ds(existing.date) ||
-      next.startTime !== existing.startTime ||
-      next.endTime !== existing.endTime ||
-      next.jobCode !== existing.jobCode;
     await audit({
       action: "schedule.update",
       resource: `Schedule:${updated.id}`,
@@ -267,14 +96,8 @@ export async function updateSchedule(
         after: next,
       },
     });
-    if (changed) {
-      await notifyEmployees([existing.employeeId], {
-        type: "SCHEDULE",
-        title: "Your shift was changed",
-        message: `Was ${formatDateOnly(existing.date)}, ${formatShiftRange(existing.startTime, existing.endTime)}. Now ${formatDateOnly(updated.date)}, ${formatShiftRange(next.startTime, next.endTime)} (${next.jobCode}).`,
-        link: "/dashboard/schedule",
-      });
-    }
+    const notification = shiftChangeNotification(existing, updated);
+    if (notification) await notifyEmployees([existing.employeeId], notification);
     revalidateSchedules();
     return ok({ id: updated.id, warnings });
   } catch (err) {
@@ -289,9 +112,11 @@ export async function updateSchedule(
 export async function deleteSchedule(id: string): Promise<ActionResult> {
   await requireAdmin();
   try {
-    const existing = await db.schedule.findUnique({ where: { id } });
+    const existing = await db.$transaction(
+      (tx) => deleteScheduleInTransaction(tx, id),
+      { isolationLevel: "ReadCommitted" },
+    );
     if (!existing) return fail("That shift was already deleted. Refresh the page.");
-    await db.schedule.delete({ where: { id } });
     await audit({
       action: "schedule.delete",
       resource: `Schedule:${id}`,
@@ -303,12 +128,7 @@ export async function deleteSchedule(id: string): Promise<ActionResult> {
         jobCode: existing.jobCode,
       },
     });
-    await notifyEmployees([existing.employeeId], {
-      type: "SCHEDULE",
-      title: "A shift was cancelled",
-      message: `${formatDateOnly(existing.date)}, ${formatShiftRange(existing.startTime, existing.endTime)} (${existing.jobCode}) was removed from your schedule.`,
-      link: "/dashboard/schedule",
-    });
+    await notifyEmployees([existing.employeeId], shiftCancelledNotification(existing));
     revalidateSchedules();
     return ok();
   } catch (err) {
@@ -368,6 +188,7 @@ export async function createSchedulesBulk(
 
     const notes = data.notes?.trim() ? data.notes.trim() : null;
     const result = await db.$transaction(async (tx) => {
+      await lockScheduleEmployees(tx, employeeIds);
       const existing = await loadNeighbors(tx, employeeIds, dates[0]!, dates[dates.length - 1]!);
       const occupied = [...existing];
       const toCreate: { employeeId: string; date: string }[] = [];
@@ -397,7 +218,7 @@ export async function createSchedulesBulk(
         });
       }
       return { toCreate, skipped };
-    });
+    }, { isolationLevel: "ReadCommitted" });
 
     const warnings = await leaveWarnings(
       result.toCreate.map((c) => ({

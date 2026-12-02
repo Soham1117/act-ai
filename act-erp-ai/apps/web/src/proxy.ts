@@ -23,6 +23,23 @@ const PUBLIC_PATHS = [
   // segment prefix, so siblings like /api/v1/identityfoo or /api/v1/other stay
   // behind the session check.
   "/api/v1/identity",
+  "/api/v1/employee-records",
+  "/api/v1/benefit-plans",
+  "/api/v1/leave-balances",
+  "/api/v1/leave-requests",
+  "/api/v1/reimbursements",
+  "/api/v1/employee-documents",
+  "/api/v1/company-documents",
+  "/api/v1/payroll",
+  "/api/v1/watch-rules",
+  "/api/v1/departments",
+  "/api/v1/job-codes",
+  "/api/v1/schedules",
+  "/api/v1/time-entries",
+  "/api/v1/reporting/contract-workers",
+  "/api/v1/reporting/contract-timesheets/export",
+  "/api/v1/reporting/employees",
+  "/api/v1/reporting/timesheets/export",
   "/api/internal/watch", // host cron; bearer-token auth in the route handler
 ];
 

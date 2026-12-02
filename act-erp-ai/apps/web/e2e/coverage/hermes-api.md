@@ -1,0 +1,134 @@
+# Hermes API and remaining admin actions
+
+The Hermes `/api/v1` routes authenticate a service bearer token, not a browser session, so Playwright cannot exercise them the way it does the UI. Each route is covered by mocked vitest route tests in `src/server/hermes-*.test.ts` (scope, input, revision, approval binding, audit). Live verification happens per release batch with the Hermes helper (see `PERSONA-TIMESHEET-API-PLAN.md`).
+
+| Item | Scenario | Status | Spec |
+|---|---|---|---|
+| `api/documents/employee-handbook` | Hermes service API | not-testable | bearer-token service route; covered by `src/server/hermes-*.test.ts` |
+| `api/payroll/workbook` | Hermes service API | not-testable | bearer-token service route; covered by `src/server/hermes-*.test.ts` |
+| `api/v1/approval-requests` | Hermes service API | not-testable | bearer-token service route; covered by `src/server/hermes-*.test.ts` |
+| `api/v1/audit-events` | Hermes service API | not-testable | bearer-token service route; covered by `src/server/hermes-*.test.ts` |
+| `api/v1/benefit-enrollments` | Hermes service API | not-testable | bearer-token service route; covered by `src/server/hermes-*.test.ts` |
+| `api/v1/benefit-enrollments/change-tier` | Hermes service API | not-testable | bearer-token service route; covered by `src/server/hermes-*.test.ts` |
+| `api/v1/benefit-enrollments/confirm` | Hermes service API | not-testable | bearer-token service route; covered by `src/server/hermes-*.test.ts` |
+| `api/v1/benefit-enrollments/end` | Hermes service API | not-testable | bearer-token service route; covered by `src/server/hermes-*.test.ts` |
+| `api/v1/benefit-enrollments/retirement` | Hermes service API | not-testable | bearer-token service route; covered by `src/server/hermes-*.test.ts` |
+| `api/v1/benefit-enrollments/retirement/confirm` | Hermes service API | not-testable | bearer-token service route; covered by `src/server/hermes-*.test.ts` |
+| `api/v1/benefit-enrollments/retirement/end` | Hermes service API | not-testable | bearer-token service route; covered by `src/server/hermes-*.test.ts` |
+| `api/v1/benefit-plans` | Hermes service API | not-testable | bearer-token service route; covered by `src/server/hermes-*.test.ts` |
+| `api/v1/benefit-plans/deactivate` | Hermes service API | not-testable | bearer-token service route; covered by `src/server/hermes-*.test.ts` |
+| `api/v1/benefit-plans/detail` | Hermes service API | not-testable | bearer-token service route; covered by `src/server/hermes-*.test.ts` |
+| `api/v1/benefit-plans/metadata` | Hermes service API | not-testable | bearer-token service route; covered by `src/server/hermes-*.test.ts` |
+| `api/v1/benefit-plans/pricing` | Hermes service API | not-testable | bearer-token service route; covered by `src/server/hermes-*.test.ts` |
+| `api/v1/benefit-plans/reactivate` | Hermes service API | not-testable | bearer-token service route; covered by `src/server/hermes-*.test.ts` |
+| `api/v1/benefit-plans/roll-forward` | Hermes service API | not-testable | bearer-token service route; covered by `src/server/hermes-*.test.ts` |
+| `api/v1/benefit-policies` | Hermes service API | not-testable | bearer-token service route; covered by `src/server/hermes-*.test.ts` |
+| `api/v1/benefit-policies/assessments` | Hermes service API | not-testable | bearer-token service route; covered by `src/server/hermes-*.test.ts` |
+| `api/v1/benefit-policies/end` | Hermes service API | not-testable | bearer-token service route; covered by `src/server/hermes-*.test.ts` |
+| `api/v1/company-documents` | Hermes service API | not-testable | bearer-token service route; covered by `src/server/hermes-*.test.ts` |
+| `api/v1/company-documents/[versionId]/file` | Hermes service API | not-testable | bearer-token service route; covered by `src/server/hermes-*.test.ts` |
+| `api/v1/company-documents/archive` | Hermes service API | not-testable | bearer-token service route; covered by `src/server/hermes-*.test.ts` |
+| `api/v1/company-documents/upload` | Hermes service API | not-testable | bearer-token service route; covered by `src/server/hermes-*.test.ts` |
+| `api/v1/company-documents/versions` | Hermes service API | not-testable | bearer-token service route; covered by `src/server/hermes-*.test.ts` |
+| `api/v1/company-documents/versions/approve` | Hermes service API | not-testable | bearer-token service route; covered by `src/server/hermes-*.test.ts` |
+| `api/v1/contract-workers/status` | Hermes service API | not-testable | bearer-token service route; covered by `src/server/hermes-*.test.ts` |
+| `api/v1/departments` | Hermes service API | not-testable | bearer-token service route; covered by `src/server/hermes-*.test.ts` |
+| `api/v1/departments/delete` | Hermes service API | not-testable | bearer-token service route; covered by `src/server/hermes-*.test.ts` |
+| `api/v1/employee-documents` | Hermes service API | not-testable | bearer-token service route; covered by `src/server/hermes-*.test.ts` |
+| `api/v1/employee-documents/[id]/file` | Hermes service API | not-testable | bearer-token service route; covered by `src/server/hermes-*.test.ts` |
+| `api/v1/employee-documents/[id]/restricted-file` | Hermes service API | not-testable | bearer-token service route; covered by `src/server/hermes-*.test.ts` |
+| `api/v1/employee-documents/delete` | Hermes service API | not-testable | bearer-token service route; covered by `src/server/hermes-*.test.ts` |
+| `api/v1/employee-handbook` | Hermes service API | not-testable | bearer-token service route; covered by `src/server/hermes-*.test.ts` |
+| `api/v1/employee-records` | Hermes service API | not-testable | bearer-token service route; covered by `src/server/hermes-*.test.ts` |
+| `api/v1/employee-records/benefit-eligibility` | Hermes service API | not-testable | bearer-token service route; covered by `src/server/hermes-*.test.ts` |
+| `api/v1/employee-records/benefits` | Hermes service API | not-testable | bearer-token service route; covered by `src/server/hermes-*.test.ts` |
+| `api/v1/employee-records/notes` | Hermes service API | not-testable | bearer-token service route; covered by `src/server/hermes-*.test.ts` |
+| `api/v1/employees/approve-hire` | Hermes service API | not-testable | bearer-token service route; covered by `src/server/hermes-*.test.ts` |
+| `api/v1/employees/role` | Hermes service API | not-testable | bearer-token service route; covered by `src/server/hermes-*.test.ts` |
+| `api/v1/employees/status` | Hermes service API | not-testable | bearer-token service route; covered by `src/server/hermes-*.test.ts` |
+| `api/v1/job-codes` | Hermes service API | not-testable | bearer-token service route; covered by `src/server/hermes-*.test.ts` |
+| `api/v1/job-codes/activate` | Hermes service API | not-testable | bearer-token service route; covered by `src/server/hermes-*.test.ts` |
+| `api/v1/job-codes/assignments` | Hermes service API | not-testable | bearer-token service route; covered by `src/server/hermes-*.test.ts` |
+| `api/v1/job-codes/assignments/remove` | Hermes service API | not-testable | bearer-token service route; covered by `src/server/hermes-*.test.ts` |
+| `api/v1/job-codes/deactivate` | Hermes service API | not-testable | bearer-token service route; covered by `src/server/hermes-*.test.ts` |
+| `api/v1/job-codes/delete` | Hermes service API | not-testable | bearer-token service route; covered by `src/server/hermes-*.test.ts` |
+| `api/v1/knowledge` | Hermes service API | not-testable | bearer-token service route; covered by `src/server/hermes-*.test.ts` |
+| `api/v1/knowledge/grants` | Hermes service API | not-testable | bearer-token service route; covered by `src/server/hermes-*.test.ts` |
+| `api/v1/knowledge/retry` | Hermes service API | not-testable | bearer-token service route; covered by `src/server/hermes-*.test.ts` |
+| `api/v1/leave-balances` | Hermes service API | not-testable | bearer-token service route; covered by `src/server/hermes-*.test.ts` |
+| `api/v1/leave-balances/adjust` | Hermes service API | not-testable | bearer-token service route; covered by `src/server/hermes-*.test.ts` |
+| `api/v1/leave-requests` | Hermes service API | not-testable | bearer-token service route; covered by `src/server/hermes-*.test.ts` |
+| `api/v1/leave-requests/approve` | Hermes service API | not-testable | bearer-token service route; covered by `src/server/hermes-*.test.ts` |
+| `api/v1/leave-requests/cancel` | Hermes service API | not-testable | bearer-token service route; covered by `src/server/hermes-*.test.ts` |
+| `api/v1/leave-requests/reject` | Hermes service API | not-testable | bearer-token service route; covered by `src/server/hermes-*.test.ts` |
+| `api/v1/notifications` | Hermes service API | not-testable | bearer-token service route; covered by `src/server/hermes-*.test.ts` |
+| `api/v1/notifications/broadcast` | Hermes service API | not-testable | bearer-token service route; covered by `src/server/hermes-*.test.ts` |
+| `api/v1/onboarding-checklists` | Hermes service API | not-testable | bearer-token service route; covered by `src/server/hermes-*.test.ts` |
+| `api/v1/onboarding-checklists/review` | Hermes service API | not-testable | bearer-token service route; covered by `src/server/hermes-*.test.ts` |
+| `api/v1/payroll/notes` | Hermes service API | not-testable | bearer-token service route; covered by `src/server/hermes-*.test.ts` |
+| `api/v1/payroll/paystub-imports/import` | Hermes service API | not-testable | bearer-token service route; covered by `src/server/hermes-*.test.ts` |
+| `api/v1/payroll/paystub-imports/preview` | Hermes service API | not-testable | bearer-token service route; covered by `src/server/hermes-*.test.ts` |
+| `api/v1/payroll/paystubs` | Hermes service API | not-testable | bearer-token service route; covered by `src/server/hermes-*.test.ts` |
+| `api/v1/payroll/paystubs/[id]/file` | Hermes service API | not-testable | bearer-token service route; covered by `src/server/hermes-*.test.ts` |
+| `api/v1/payroll/paystubs/delete` | Hermes service API | not-testable | bearer-token service route; covered by `src/server/hermes-*.test.ts` |
+| `api/v1/payroll/periods` | Hermes service API | not-testable | bearer-token service route; covered by `src/server/hermes-*.test.ts` |
+| `api/v1/payroll/periods/close` | Hermes service API | not-testable | bearer-token service route; covered by `src/server/hermes-*.test.ts` |
+| `api/v1/payroll/periods/create` | Hermes service API | not-testable | bearer-token service route; covered by `src/server/hermes-*.test.ts` |
+| `api/v1/payroll/periods/delete` | Hermes service API | not-testable | bearer-token service route; covered by `src/server/hermes-*.test.ts` |
+| `api/v1/payroll/periods/reopen` | Hermes service API | not-testable | bearer-token service route; covered by `src/server/hermes-*.test.ts` |
+| `api/v1/payroll/periods/update` | Hermes service API | not-testable | bearer-token service route; covered by `src/server/hermes-*.test.ts` |
+| `api/v1/payroll/workbook` | Hermes service API | not-testable | bearer-token service route; covered by `src/server/hermes-*.test.ts` |
+| `api/v1/reimbursements` | Hermes service API | not-testable | bearer-token service route; covered by `src/server/hermes-*.test.ts` |
+| `api/v1/reimbursements/approve` | Hermes service API | not-testable | bearer-token service route; covered by `src/server/hermes-*.test.ts` |
+| `api/v1/reimbursements/pay` | Hermes service API | not-testable | bearer-token service route; covered by `src/server/hermes-*.test.ts` |
+| `api/v1/reimbursements/receipts` | Hermes service API | not-testable | bearer-token service route; covered by `src/server/hermes-*.test.ts` |
+| `api/v1/reimbursements/receipts/[id]/file` | Hermes service API | not-testable | bearer-token service route; covered by `src/server/hermes-*.test.ts` |
+| `api/v1/reimbursements/reject` | Hermes service API | not-testable | bearer-token service route; covered by `src/server/hermes-*.test.ts` |
+| `api/v1/reimbursements/reopen` | Hermes service API | not-testable | bearer-token service route; covered by `src/server/hermes-*.test.ts` |
+| `api/v1/reimbursements/under-review` | Hermes service API | not-testable | bearer-token service route; covered by `src/server/hermes-*.test.ts` |
+| `api/v1/reporting/contract-timesheets/export` | Hermes service API | not-testable | bearer-token service route; covered by `src/server/hermes-*.test.ts` |
+| `api/v1/reporting/contract-workers` | Hermes service API | not-testable | bearer-token service route; covered by `src/server/hermes-*.test.ts` |
+| `api/v1/reporting/employees` | Hermes service API | not-testable | bearer-token service route; covered by `src/server/hermes-*.test.ts` |
+| `api/v1/reporting/hours/period-export` | Hermes service API | not-testable | bearer-token service route; covered by `src/server/hermes-*.test.ts` |
+| `api/v1/reporting/timesheets/export` | Hermes service API | not-testable | bearer-token service route; covered by `src/server/hermes-*.test.ts` |
+| `api/v1/requests` | Hermes service API | not-testable | bearer-token service route; covered by `src/server/hermes-*.test.ts` |
+| `api/v1/requests/complete` | Hermes service API | not-testable | bearer-token service route; covered by `src/server/hermes-*.test.ts` |
+| `api/v1/requests/process` | Hermes service API | not-testable | bearer-token service route; covered by `src/server/hermes-*.test.ts` |
+| `api/v1/requests/reject` | Hermes service API | not-testable | bearer-token service route; covered by `src/server/hermes-*.test.ts` |
+| `api/v1/requests/reopen` | Hermes service API | not-testable | bearer-token service route; covered by `src/server/hermes-*.test.ts` |
+| `api/v1/schedules` | Hermes service API | not-testable | bearer-token service route; covered by `src/server/hermes-*.test.ts` |
+| `api/v1/schedules/bulk` | Hermes service API | not-testable | bearer-token service route; covered by `src/server/hermes-*.test.ts` |
+| `api/v1/schedules/bulk/delete` | Hermes service API | not-testable | bearer-token service route; covered by `src/server/hermes-*.test.ts` |
+| `api/v1/schedules/delete` | Hermes service API | not-testable | bearer-token service route; covered by `src/server/hermes-*.test.ts` |
+| `api/v1/schedules/team` | Hermes service API | not-testable | bearer-token service route; covered by `src/server/hermes-*.test.ts` |
+| `api/v1/schedules/templates` | Hermes service API | not-testable | bearer-token service route; covered by `src/server/hermes-*.test.ts` |
+| `api/v1/schedules/templates/delete` | Hermes service API | not-testable | bearer-token service route; covered by `src/server/hermes-*.test.ts` |
+| `api/v1/settings` | Hermes service API | not-testable | bearer-token service route; covered by `src/server/hermes-*.test.ts` |
+| `api/v1/time-entries` | Hermes service API | not-testable | bearer-token service route; covered by `src/server/hermes-*.test.ts` |
+| `api/v1/time-entries/approvals` | Hermes service API | not-testable | bearer-token service route; covered by `src/server/hermes-*.test.ts` |
+| `api/v1/time-entries/approvals/approve` | Hermes service API | not-testable | bearer-token service route; covered by `src/server/hermes-*.test.ts` |
+| `api/v1/time-entries/approvals/bulk-approve` | Hermes service API | not-testable | bearer-token service route; covered by `src/server/hermes-*.test.ts` |
+| `api/v1/time-entries/approvals/bulk-reject` | Hermes service API | not-testable | bearer-token service route; covered by `src/server/hermes-*.test.ts` |
+| `api/v1/time-entries/approvals/re-approve` | Hermes service API | not-testable | bearer-token service route; covered by `src/server/hermes-*.test.ts` |
+| `api/v1/time-entries/approvals/re-reject` | Hermes service API | not-testable | bearer-token service route; covered by `src/server/hermes-*.test.ts` |
+| `api/v1/time-entries/approvals/reject` | Hermes service API | not-testable | bearer-token service route; covered by `src/server/hermes-*.test.ts` |
+| `api/v1/time-entries/correction-context` | Hermes service API | not-testable | bearer-token service route; covered by `src/server/hermes-*.test.ts` |
+| `api/v1/time-entries/corrections/create` | Hermes service API | not-testable | bearer-token service route; covered by `src/server/hermes-*.test.ts` |
+| `api/v1/time-entries/corrections/delete` | Hermes service API | not-testable | bearer-token service route; covered by `src/server/hermes-*.test.ts` |
+| `api/v1/time-entries/corrections/edit` | Hermes service API | not-testable | bearer-token service route; covered by `src/server/hermes-*.test.ts` |
+| `api/v1/time-entries/corrections/force-clock-out` | Hermes service API | not-testable | bearer-token service route; covered by `src/server/hermes-*.test.ts` |
+| `api/v1/time-entries/corrections/reopen` | Hermes service API | not-testable | bearer-token service route; covered by `src/server/hermes-*.test.ts` |
+| `api/v1/time-entries/mass-hours/commit` | Hermes service API | not-testable | bearer-token service route; covered by `src/server/hermes-*.test.ts` |
+| `api/v1/time-entries/punch-photos` | Hermes service API | not-testable | bearer-token service route; covered by `src/server/hermes-*.test.ts` |
+| `api/v1/watch-findings` | Hermes service API | not-testable | bearer-token service route; covered by `src/server/hermes-*.test.ts` |
+| `api/v1/watch-findings/act` | Hermes service API | not-testable | bearer-token service route; covered by `src/server/hermes-*.test.ts` |
+| `api/v1/watch-proposals` | Hermes service API | not-testable | bearer-token service route; covered by `src/server/hermes-*.test.ts` |
+| `api/v1/watch-proposals/decide` | Hermes service API | not-testable | bearer-token service route; covered by `src/server/hermes-*.test.ts` |
+| `api/v1/watch-rules` | Hermes service API | not-testable | bearer-token service route; covered by `src/server/hermes-*.test.ts` |
+| `api/v1/watch-rules/policy` | Hermes service API | not-testable | bearer-token service route; covered by `src/server/hermes-*.test.ts` |
+| `decideApprovalRequest`, `approveWatchRuleChange`, `approvePayrollPeriodChange`, `approveRecordChange` | Admin → Settings → Hermes activity approvals | planned | no e2e spec yet; approval binding covered by `src/server/hermes-approval-requests.test.ts` |
+| `previewMassContractHours`, `commitMassContractHours` | contractor mass hours | planned | no e2e spec yet |
+| `adminCreateManualContractTimeEntry`, `adminDeleteContractTimeEntry` | contractor manual entry and deletion | planned | no e2e spec yet |
+| `exportIndividualEmployeeHours` | individual employee hours export | planned | no e2e spec yet |
+| `listPayrollNotes`, `savePayrollNote` | payroll notes | planned | no e2e spec yet |
+| `createClockOutProposal`, `decideClockOutProposal` | Watch clock-out proposals | planned | no e2e spec yet |

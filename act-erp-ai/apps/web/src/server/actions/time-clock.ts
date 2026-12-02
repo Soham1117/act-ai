@@ -7,7 +7,7 @@ import { requireAdmin } from "@/lib/auth";
 import { audit } from "@/lib/audit";
 import { notifyEmployees } from "@/lib/notify";
 import { ok, fail, failFromUnknown, type ActionResult } from "@/lib/action-result";
-import { formatDateOnly, formatHours } from "@/lib/format";
+import { timeReviewNotification, writeTimeReview } from "@/server/time-review";
 import { revalidateTimePages, withEmployeeLock } from "@/server/time-core";
 
 // NOTE: the punch helpers (_clockIn/_clockOut/_startBreak/_endBreak) live in
@@ -25,18 +25,6 @@ const reviewSchema = z.object({
   /** Explicitly re-decide an entry that was already approved or rejected. */
   allowReReview: z.boolean().optional(),
 });
-
-function reviewMessage(
-  decision: "APPROVED" | "REJECTED",
-  date: Date,
-  totalWorkMin: number,
-  notes: string | null | undefined,
-) {
-  const base = `Your timesheet for ${formatDateOnly(date)} (${formatHours(totalWorkMin)}) was ${
-    decision === "APPROVED" ? "approved" : "rejected"
-  }.`;
-  return notes ? `${base} ${decision === "REJECTED" ? "Reason" : "Note"}: ${notes}` : base;
-}
 
 export async function reviewTimeEntry(
   input: z.infer<typeof reviewSchema>,
@@ -70,16 +58,10 @@ export async function reviewTimeEntry(
           error: `This entry was already ${entry.approvalStatus.toLowerCase()}. Refresh the page.`,
         };
       }
-      const updated = await tx.timeEntry.update({
-        where: { id: entry.id },
-        data: {
-          approvalStatus: data.decision,
-          status: data.decision,
-          approvedById: admin.employeeId,
-          approvalDate: new Date(),
-          approvalNotes: notes,
-        },
+      const updated = await writeTimeReview(tx, {
+        id: entry.id, decision: data.decision, approverId: admin.employeeId!, notes,
       });
+      if (!updated) return { error: "The time entry changed. Refresh the page." };
       return { entry, updated };
     });
     if ("error" in result) return fail(result.error!);
@@ -96,13 +78,7 @@ export async function reviewTimeEntry(
         reReview: entry.approvalStatus !== "PENDING",
       },
     });
-    await notifyEmployees([entry.employeeId], {
-      type: "TIME",
-      title: data.decision === "APPROVED" ? "Timesheet approved" : "Timesheet rejected",
-      message: reviewMessage(data.decision, entry.date, updated.totalWorkMin, notes),
-      link: "/dashboard/time-tracking",
-      priority: data.decision === "REJECTED" ? "HIGH" : "MEDIUM",
-    });
+    await notifyEmployees([entry.employeeId], timeReviewNotification(data.decision, entry.date, updated.totalWorkMin, notes));
     revalidateTimePages();
     return ok({ id: updated.id, approvalStatus: updated.approvalStatus });
   } catch (err) {

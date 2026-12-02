@@ -208,10 +208,9 @@ describe("business timezone helpers", () => {
 
 describe("approved admin time corrections", () => {
   it("resets approval metadata only when approved payable time changes", () => {
-    const source = readFileSync(
-      new URL("../server/actions/time-admin.ts", import.meta.url),
-      "utf8",
-    );
+    const source = ["../server/time-admin-core.ts", "../server/actions/time-admin.ts"]
+      .map((file) => readFileSync(new URL(file, import.meta.url), "utf8"))
+      .join("\n");
 
     expect(source).toContain('entry.approvalStatus === "APPROVED"');
     expect(source).toContain("payableTimeChanged(entry");

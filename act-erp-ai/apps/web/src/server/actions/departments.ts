@@ -6,28 +6,9 @@ import { db } from "@/lib/db";
 import { requireAdmin } from "@/lib/auth";
 import { audit } from "@/lib/audit";
 import { ok, fail, failFromUnknown, type ActionResult } from "@/lib/action-result";
+import { departmentDeleteBlocker, departmentSchema } from "@/server/employee-catalog";
 
-// Blank code/description must become null: `code` is unique, so two "" values
-// would collide.
-const blankToNull = (v: string | null | undefined) => {
-  const t = v?.trim();
-  return t ? t : null;
-};
-
-const schema = z.object({
-  name: z.string().trim().min(2),
-  code: z
-    .string()
-    .max(8)
-    .optional()
-    .nullable()
-    .transform((v) => blankToNull(v)?.toUpperCase() ?? null),
-  description: z
-    .string()
-    .optional()
-    .nullable()
-    .transform((v) => blankToNull(v)),
-});
+const schema = departmentSchema;
 
 export async function createDepartment(
   input: z.input<typeof schema>,
@@ -80,20 +61,8 @@ export async function deleteDepartment(id: string): Promise<ActionResult> {
   try {
     const dept = await db.department.findUnique({ where: { id }, select: { name: true } });
     if (!dept) return fail("That department no longer exists. Refresh the page.");
-    const headcount = await db.employee.count({ where: { departmentId: id } });
-    if (headcount > 0) {
-      return fail(
-        `Cannot delete this department: ${headcount} employee(s) are still assigned. Reassign them first, then try again.`,
-      );
-    }
-    const pendingInvites = await db.onboardingInvite.count({
-      where: { departmentId: id, status: "PENDING", expiresAt: { gt: new Date() } },
-    });
-    if (pendingInvites > 0) {
-      return fail(
-        `Cannot delete this department: ${pendingInvites} open onboarding invite(s) use it. Revoke them first.`,
-      );
-    }
+    const blocker = await departmentDeleteBlocker(db, id);
+    if (blocker) return fail(blocker);
     await db.department.delete({ where: { id } });
     await audit({
       action: "department.delete",

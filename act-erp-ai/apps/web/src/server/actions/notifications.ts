@@ -5,17 +5,7 @@ import { z } from "zod";
 import { db } from "@/lib/db";
 import { requireUser, requireAdmin } from "@/lib/auth";
 import { ok, fail, failFromUnknown, type ActionResult } from "@/lib/action-result";
-
-const broadcastSchema = z.object({
-  type: z.enum(["PAYROLL", "COMPANY", "ANNOUNCEMENT", "POLICY", "OTHER"]),
-  title: z.string().min(2).max(120),
-  message: z.string().min(2),
-  priority: z.enum(["LOW", "MEDIUM", "HIGH", "URGENT"]).default("MEDIUM"),
-  link: z.string().url().optional().or(z.literal("")),
-  /** Empty/undefined → broadcast to all active employees. */
-  employeeIds: z.array(z.string()).optional(),
-  departmentIds: z.array(z.string()).optional(),
-});
+import { broadcastSchema, createBroadcast, resolveBroadcastRecipients } from "@/server/notification-broadcast";
 
 export async function broadcastNotification(
   input: z.infer<typeof broadcastSchema>,
@@ -24,20 +14,7 @@ export async function broadcastNotification(
   try {
     const data = broadcastSchema.parse(input);
 
-    let recipients: { id: string }[] = [];
-    if (data.employeeIds && data.employeeIds.length > 0) {
-      recipients = data.employeeIds.map((id) => ({ id }));
-    } else if (data.departmentIds && data.departmentIds.length > 0) {
-      recipients = await db.employee.findMany({
-        where: { employmentStatus: "ACTIVE", departmentId: { in: data.departmentIds } },
-        select: { id: true },
-      });
-    } else {
-      recipients = await db.employee.findMany({
-        where: { employmentStatus: "ACTIVE" },
-        select: { id: true },
-      });
-    }
+    const recipients = await resolveBroadcastRecipients(db, data);
 
     if (recipients.length === 0) {
       return fail(
@@ -45,22 +22,7 @@ export async function broadcastNotification(
       );
     }
 
-    const created = await db.notification.create({
-      data: {
-        type: data.type,
-        title: data.title,
-        message: data.message,
-        priority: data.priority,
-        link: data.link || null,
-        senderId: admin.id,
-        recipients: {
-          createMany: {
-            data: recipients.map((r) => ({ employeeId: r.id })),
-            skipDuplicates: true,
-          },
-        },
-      },
-    });
+    const created = await createBroadcast(db, data, admin.id, recipients);
 
     revalidatePath("/admin/notifications");
     revalidatePath("/dashboard/notifications");

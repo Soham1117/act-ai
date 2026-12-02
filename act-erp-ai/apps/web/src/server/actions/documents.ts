@@ -9,9 +9,9 @@ import { uploadFile, deleteFile } from "@/lib/storage";
 import { audit } from "@/lib/audit";
 import { validateUpload } from "@/lib/upload-validation";
 import { notifyEmployees } from "@/lib/notify";
+import { DOC_TYPES, deleteEmployeeDocumentRow, documentAvailableNotification, employeeDocumentIsRetained, employeeDocumentPath } from "@/server/document-employee";
 import { ok, fail, failFromUnknown, type ActionResult } from "@/lib/action-result";
 
-const DOC_TYPES = ["PERSONAL", "COMPANY", "ONBOARDING", "BENEFITS", "TRAINING"] as const;
 
 const uploadSchema = z.object({
   title: z.string().trim().min(2).max(200),
@@ -72,7 +72,7 @@ export async function uploadDocument(
     const v = validateUpload("document", { name: file.name, bytes: file.bytes });
     if (!v.ok) return fail(v.error, "businessErrors.documents.upload");
 
-    const path = `${targetEmployeeId}/${Date.now()}-${v.safeFileName}`;
+    const path = employeeDocumentPath(targetEmployeeId, v.safeFileName);
     const { key } = await uploadFile("documents", path, file.bytes, {
       contentType: v.contentType,
     });
@@ -107,14 +107,7 @@ export async function uploadDocument(
       },
     });
     if (user.role === "ADMIN" && targetEmployeeId !== user.employeeId) {
-      await notifyEmployees([targetEmployeeId], {
-      translationKey: "notificationTemplates.documentAvailable",
-      translationParams: { title: data.title },
-        type: "COMPANY",
-        title: "New document available",
-        message: `A new document "${data.title}" was added to your documents.`,
-        link: "/dashboard/documents",
-      });
+      await notifyEmployees([targetEmployeeId], documentAvailableNotification(data.title));
     }
     revalidatePath("/admin/documents");
     revalidatePath("/dashboard/documents");
@@ -243,14 +236,7 @@ export async function uploadDocumentBulk(
         skippedForConsent: skippedEmployeeIds.length,
       },
     });
-    await notifyEmployees(targetIds, {
-      translationKey: "notificationTemplates.documentAvailable",
-      translationParams: { title: data.title },
-      type: data.documentType === "BENEFITS" ? "BENEFITS" : "COMPANY",
-      title: "New document available",
-      message: `A new document "${data.title}" was added to your documents.`,
-      link: "/dashboard/documents",
-    });
+    await notifyEmployees(targetIds, documentAvailableNotification(data.title, data.documentType === "BENEFITS" ? "BENEFITS" : "COMPANY"));
     revalidatePath("/admin/documents");
     revalidatePath("/dashboard/documents");
     revalidatePath("/dashboard/benefits");
@@ -283,16 +269,10 @@ export async function deleteDocument(id: string): Promise<ActionResult> {
       return fail("You can only delete documents you uploaded yourself. Ask an admin if you need this removed.", "errors.documents.youCanOnlyDeleteDocumentsYou_b863b");
     }
 
-    const evidenceReferences = await db.onboardingChecklistItem.count({ where: { submittedDocumentId: id } });
-    const handbookReferences = await db.handbookAcknowledgment.count({ where: { evidenceDocumentId: id } });
-    if (evidenceReferences || handbookReferences) {
+    if (await employeeDocumentIsRetained(db, id)) {
       return fail("This file is retained as onboarding or handbook evidence. Ask HR to review its checklist link before removing it.");
     }
-    await db.document.delete({ where: { id } });
-    const stillReferenced = await db.document.count({
-      where: { fileName: doc.fileName },
-    });
-    if (stillReferenced === 0) {
+    if (await deleteEmployeeDocumentRow(db, doc)) {
       await deleteFile("documents", doc.fileName).catch(() => null);
     }
 

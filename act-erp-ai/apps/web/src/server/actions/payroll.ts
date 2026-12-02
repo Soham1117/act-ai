@@ -17,11 +17,12 @@ import type { ParsedPaystub } from "@/lib/paystub-parser";
 import { validateUpload } from "@/lib/upload-validation";
 import { audit } from "@/lib/audit";
 import {
-  derivePeriodStatus,
-  periodState,
-  validatePeriodDates,
-} from "@/lib/payroll-period";
-import { loadPeriodCounts } from "@/server/payroll-close";
+  createPayrollPeriodInTransaction,
+  deletePayrollPeriodInTransaction,
+  updatePayrollPeriodInTransaction,
+} from "@/server/payroll-calendar";
+import { closePayrollPeriodInTransaction } from "@/server/payroll-period-close";
+import { reopenPayrollPeriodInTransaction } from "@/server/payroll-period-reopen";
 import { ok, fail, failFromUnknown, type ActionResult } from "@/lib/action-result";
 
 const dateStr = z.string().regex(/^\d{4}-\d{2}-\d{2}$/, "Use a valid date");
@@ -185,57 +186,21 @@ const calendarSchema = z.object({
   notes: z.string().max(2000).optional(),
 });
 
-/** The stored status always follows the dates now; closing is a separate action. */
-function resolveStatus(
-  _requested: z.infer<typeof calendarSchema>["status"],
-  start: Date,
-  end: Date,
-) {
-  return derivePeriodStatus(start, end);
-}
-
 export async function createPayrollPeriod(
   input: z.input<typeof calendarSchema>,
 ): Promise<ActionResult<{ id: string }>> {
   const admin = await requireAdmin();
   try {
     const data = calendarSchema.parse(input);
-    const check = validatePeriodDates(data.payPeriodStart, data.payPeriodEnd, data.payDate);
-    if (!check.ok) return fail(check.error);
-    const start = new Date(`${data.payPeriodStart}T00:00:00.000Z`);
-    const end = new Date(`${data.payPeriodEnd}T00:00:00.000Z`);
-    const period = await db.$transaction(async (tx) => {
-      await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext('payroll-calendar-period-writes'))`;
-      const overlap = await tx.payrollCalendar.findFirst({
-        where: { payPeriodStart: { lte: end }, payPeriodEnd: { gte: start } },
-        select: { title: true, payPeriodStart: true, payPeriodEnd: true },
-      });
-      if (overlap) {
-        return {
-          error: `This period overlaps "${overlap.title}" (${overlap.payPeriodStart.toISOString().slice(0, 10)} to ${overlap.payPeriodEnd.toISOString().slice(0, 10)}). Choose dates after that period ends, or edit the existing period.`,
-        } as const;
-      }
-      const created = await tx.payrollCalendar.create({
-        data: {
-          title: data.title,
-          payPeriodStart: start,
-          payPeriodEnd: end,
-          payDate: new Date(`${data.payDate}T00:00:00.000Z`),
-          status: resolveStatus(data.status, start, end),
-          notes: data.notes || null,
-          createdById: admin.id,
-        },
-      });
-      return { created } as const;
-    });
-    if ("error" in period && period.error) return fail(period.error);
+    const period = await db.$transaction((tx) => createPayrollPeriodInTransaction(tx, data, admin.id));
+    if (!period.ok) return period;
     await audit({
       action: "payroll.period.create",
-      resource: `PayrollCalendar:${period.created.id}`,
+      resource: `PayrollCalendar:${period.id}`,
       diff: { title: data.title, start: data.payPeriodStart, end: data.payPeriodEnd },
     });
     revalidatePath("/admin/payroll");
-    return ok({ id: period.created.id });
+    return ok({ id: period.id });
   } catch (err) {
     return failFromUnknown(err);
   }
@@ -248,42 +213,8 @@ export async function updatePayrollPeriod(
   await requireAdmin();
   try {
     const data = calendarSchema.parse(input);
-    const check = validatePeriodDates(data.payPeriodStart, data.payPeriodEnd, data.payDate);
-    if (!check.ok) return fail(check.error);
-    const start = new Date(`${data.payPeriodStart}T00:00:00.000Z`);
-    const end = new Date(`${data.payPeriodEnd}T00:00:00.000Z`);
-    const result = await db.$transaction(async (tx) => {
-      await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext('payroll-calendar-period-writes'))`;
-      const existing = await tx.payrollCalendar.findUnique({ where: { id }, select: { id: true, closedAt: true } });
-      if (!existing) return { error: "That pay period no longer exists. Refresh the page and try again." } as const;
-      if (existing.closedAt) return { error: "This pay period is closed. Reopen it before editing it." } as const;
-      const overlap = await tx.payrollCalendar.findFirst({
-        where: {
-          id: { not: id },
-          payPeriodStart: { lte: end },
-          payPeriodEnd: { gte: start },
-        },
-        select: { title: true, payPeriodStart: true, payPeriodEnd: true },
-      });
-      if (overlap) {
-        return {
-          error: `This period overlaps "${overlap.title}" (${overlap.payPeriodStart.toISOString().slice(0, 10)} to ${overlap.payPeriodEnd.toISOString().slice(0, 10)}). Choose non-overlapping dates, or edit the other period first.`,
-        } as const;
-      }
-      await tx.payrollCalendar.update({
-        where: { id },
-        data: {
-          title: data.title,
-          payPeriodStart: start,
-          payPeriodEnd: end,
-          payDate: new Date(`${data.payDate}T00:00:00.000Z`),
-          status: resolveStatus(data.status, start, end),
-          notes: data.notes || null,
-        },
-      });
-      return { updated: true } as const;
-    });
-    if ("error" in result && result.error) return fail(result.error);
+    const result = await db.$transaction((tx) => updatePayrollPeriodInTransaction(tx, id, data));
+    if (!result.ok) return result;
     await audit({
       action: "payroll.period.update",
       resource: `PayrollCalendar:${id}`,
@@ -301,14 +232,12 @@ export async function updatePayrollPeriod(
 export async function deletePayrollPeriod(id: string): Promise<ActionResult> {
   await requireAdmin();
   try {
-    const existing = await db.payrollCalendar.findUnique({ where: { id } });
-    if (!existing) return fail("That pay period was already deleted. Refresh the page.", "errors.payroll.thatPayPeriodWasAlreadyDeleted_910de");
-    if (existing.closedAt) return fail("This pay period is closed. Reopen it before deleting it.");
-    await db.payrollCalendar.delete({ where: { id } });
+    const removed = await db.$transaction((tx) => deletePayrollPeriodInTransaction(tx, id));
+    if (!removed.ok) return removed;
     await audit({
       action: "payroll.period.delete",
       resource: `PayrollCalendar:${id}`,
-      diff: { title: existing.title },
+      diff: { title: removed.title },
     });
     revalidatePath("/admin/payroll");
     revalidatePath("/dashboard/payroll");
@@ -327,41 +256,15 @@ export async function closePayrollPeriod(id: string): Promise<ActionResult> {
   const admin = await requireAdmin();
   try {
     const outcome = await db.$transaction(async (tx) => {
-      // Match the row locks held by Watch corrections before checking blockers.
-      await tx.$queryRaw`SELECT id FROM "PayrollCalendar" WHERE id = ${id} FOR UPDATE`;
-      const period = await tx.payrollCalendar.findUnique({ where: { id } });
-      if (!period) return fail("That pay period no longer exists. Refresh the page.");
-      if (period.closedAt) return fail("This pay period is already closed.");
-      const counts = (await loadPeriodCounts([period], tx)).get(id)!;
-      const state = periodState({
-        start: period.payPeriodStart,
-        end: period.payPeriodEnd,
-        closedAt: null,
-        pending: counts.pending,
-        open: counts.open,
-      });
-      if (state === "UPCOMING" || state === "CURRENT") {
-        return fail("This pay period is not over yet. Close it after its last day.");
-      }
-      if (state === "REVIEW") {
-        const parts = [
-          counts.pending ? `${counts.pending} ${counts.pending === 1 ? "entry is" : "entries are"} waiting for approval` : "",
-          counts.open ? `${counts.open} ${counts.open === 1 ? "person is" : "people are"} still clocked in` : "",
-        ].filter(Boolean);
-        return fail(`Not ready to close: ${parts.join(" and ")}. Approve or fix them first.`);
-      }
-      const result = await tx.payrollCalendar.updateMany({
-        where: { id, closedAt: null },
-        data: { closedAt: new Date(), closedById: admin.id },
-      });
-      if (result.count === 0) return fail("This pay period was just closed by someone else.");
+      const closed = await closePayrollPeriodInTransaction(tx, id, admin.id);
+      if (!closed.ok) return closed;
       await tx.auditLog.create({
         data: {
           actorId: admin.id,
           actorEmail: admin.email,
           action: "payroll.period.close",
           resource: `PayrollCalendar:${id}`,
-          diff: { title: period.title },
+          diff: { title: closed.title },
         },
       });
       return ok();
@@ -381,15 +284,21 @@ export async function reopenPayrollPeriod(id: string, reason: string): Promise<A
   try {
     const why = reason.trim();
     if (why.length < 3) return fail("Enter a reason for reopening this period.");
-    const period = await db.payrollCalendar.findUnique({ where: { id } });
-    if (!period) return fail("That pay period no longer exists. Refresh the page.");
-    if (!period.closedAt) return fail("This pay period is not closed.");
-    await db.payrollCalendar.update({ where: { id }, data: { closedAt: null, closedById: null } });
-    await audit({
-      action: "payroll.period.reopen",
-      resource: `PayrollCalendar:${id}`,
-      diff: { title: period.title, reason: why, closedAt: period.closedAt.toISOString(), actorId: admin.id },
+    const outcome = await db.$transaction(async (tx) => {
+      const period = await reopenPayrollPeriodInTransaction(tx, id);
+      if (!period.ok) return period;
+      await tx.auditLog.create({
+        data: {
+          actorId: admin.id,
+          actorEmail: admin.email,
+          action: "payroll.period.reopen",
+          resource: `PayrollCalendar:${id}`,
+          diff: { title: period.title, reason: why, closedAt: period.closedAt.toISOString(), actorId: admin.id },
+        },
+      });
+      return ok();
     });
+    if (!outcome.ok) return outcome;
     revalidatePath("/admin/payroll");
     revalidatePath(`/admin/payroll/${id}`);
     return ok();

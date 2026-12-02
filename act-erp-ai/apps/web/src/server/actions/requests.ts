@@ -13,7 +13,13 @@ import { audit } from "@/lib/audit";
 import { READ_ONLY_MESSAGE } from "@/lib/access";
 import { notifyAdmins, notifyEmployees } from "@/lib/notify";
 import { ok, fail, failFromUnknown, type ActionResult } from "@/lib/action-result";
-import { REQUEST_TRANSITIONS, type RequestStatusKey } from "@/lib/request-transitions";
+import type { RequestStatusKey } from "@/lib/request-transitions";
+import {
+  REQUEST_TYPES,
+  createRequestInTransaction,
+  requestStatusNotification,
+  transitionRequestInTransaction,
+} from "@/server/request-transition";
 
 function revalidateRequests() {
   revalidatePath("/dashboard/requests");
@@ -31,21 +37,7 @@ async function writableOrFail(): Promise<{ user: SessionUser } | { error: string
 }
 
 const submitSchema = z.object({
-  type: z.enum([
-    "DOCUMENT_REQUEST",
-    "DETAILS_CHANGE",
-    "LEAVE_REQUEST",
-    "PAYROLL_INQUIRY",
-    "SCHEDULE_CHANGE",
-    "ACCESS_REQUEST",
-    "TRAINING_REQUEST",
-    "EQUIPMENT_REQUEST",
-    "LOCATION_CHANGE",
-    "TEAM_REQUEST",
-    "PROJECT_REQUEST",
-    "BENEFITS_INQUIRY",
-    "OTHER",
-  ]),
+  type: z.enum(REQUEST_TYPES),
   title: z.string().trim().min(2).max(120),
   description: z.string().trim().min(2).max(5000),
 });
@@ -71,25 +63,14 @@ export async function submitRequest(
       );
     }
 
-    const created = await db.$transaction(async (tx) => {
-      const r = await tx.request.create({
-        data: {
-          employeeId: user.employeeId!,
-          type: data.type,
-          title: data.title,
-          description: data.description,
-        },
-      });
-      await tx.requestStatusHistory.create({
-        data: {
-          requestId: r.id,
-          status: "PENDING",
-          note: "Submitted by employee",
-          updatedById: user.employeeId,
-        },
-      });
-      return r;
-    });
+    const created = await db.$transaction((tx) =>
+      createRequestInTransaction(tx, {
+        employeeId: user.employeeId!,
+        type: data.type,
+        title: data.title,
+        description: data.description,
+      }),
+    );
     await audit({
       action: "request.submit",
       resource: `Request:${created.id}`,
@@ -168,53 +149,15 @@ async function transition(
   auditAction: string,
   isReopen = false,
 ): Promise<ActionResult<{ id: string; status: string }>> {
-  type TxResult =
-    | { error: string; errorCode?: string; errorParams?: Record<string, string | number> }
-    | { employeeId: string; title: string; from: string };
-  const result: TxResult = await db.$transaction(async (tx): Promise<TxResult> => {
-    const cur = await tx.request.findUnique({ where: { id: requestId } });
-    if (!cur)
-      return {
-        error: "That request no longer exists. Refresh the page.",
-        errorCode: "businessErrors.request.missing",
-      };
-    const allowed = isReopen
-      ? cur.status === "COMPLETED" || cur.status === "REJECTED"
-      : REQUEST_TRANSITIONS[cur.status].includes(to);
-    if (!allowed) {
-      return {
-        error: isReopen
-          ? "Only completed or rejected requests can be reopened."
-          : `A ${cur.status.toLowerCase()} request cannot be moved to ${to.toLowerCase()}. Refresh the page.`,
-        errorCode: isReopen
-          ? "businessErrors.request.reopenState"
-          : "businessErrors.request.transition",
-        errorParams: { from: cur.status, to },
-      };
-    }
-    const res = await tx.request.updateMany({
-      where: { id: requestId, status: cur.status },
-      data: {
-        status: to,
-        adminNotes: note ?? undefined,
-        reviewerId: admin.employeeId ?? undefined,
-      },
-    });
-    if (res.count !== 1)
-      return {
-        error: "That request was just changed by someone else. Refresh the page.",
-        errorCode: "businessErrors.request.changed",
-      };
-    await tx.requestStatusHistory.create({
-      data: {
-        requestId,
-        status: to,
-        note: note ?? (isReopen ? "Reopened" : null),
-        updatedById: admin.employeeId ?? null,
-      },
-    });
-    return { employeeId: cur.employeeId, title: cur.title, from: cur.status };
-  });
+  const result = await db.$transaction((tx) =>
+    transitionRequestInTransaction(tx, {
+      requestId,
+      to,
+      note,
+      reviewerId: admin.employeeId ?? null,
+      isReopen,
+    }),
+  );
   if ("error" in result) return fail(result.error, result.errorCode, result.errorParams);
 
   await audit({
@@ -222,22 +165,7 @@ async function transition(
     resource: `Request:${requestId}`,
     diff: { from: result.from, to, note },
   });
-  const verb =
-    to === "PROCESSING"
-      ? "is being processed"
-      : to === "COMPLETED"
-        ? "was completed"
-        : to === "REJECTED"
-          ? "was rejected"
-          : "was reopened";
-  await notifyEmployees([result.employeeId], {
-    translationKey: "notificationTemplates.requestStatus",
-    translationParams: { title: result.title, status: to, note: note ?? "" },
-    type: "REQUEST",
-    title: `Request ${to.toLowerCase()}`,
-    message: `Your request "${result.title}" ${verb}.${note ? ` Note: ${note}` : ""}`,
-    link: "/dashboard/requests",
-  });
+  await notifyEmployees([result.employeeId], requestStatusNotification(result.title, to, note));
   revalidateRequests();
   return ok({ id: requestId, status: to });
 }

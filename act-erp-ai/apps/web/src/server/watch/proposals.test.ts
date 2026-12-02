@@ -91,6 +91,20 @@ describe("L3 missing-clock-out lifecycle", () => {
     expect(await decideProposal(actor, { id: "proposal", action: "APPROVE", confirmedActualEnd: true })).toMatchObject({ ok: true, status: "APPLIED" });
     expect(mocks.close).toHaveBeenCalledTimes(1);
   });
+  it("runs beforeCommit inside the decision and aborts without recording an error when the hook throws", async () => {
+    const hook = vi.fn().mockRejectedValue(new Error("approval invalid"));
+    expect(await decideProposal(actor, { id: "proposal", action: "REJECT" }, { beforeCommit: hook })).toMatchObject({ ok: false });
+    expect(hook).toHaveBeenCalledWith(tx, proposal);
+    expect(mocks.proposalUpdate).not.toHaveBeenCalled();
+    expect(mocks.audit).not.toHaveBeenCalled();
+  });
+
+  it("rolls back the hook when the decision itself fails", async () => {
+    const hook = vi.fn().mockResolvedValue(undefined);
+    expect(await decideProposal(actor, { id: "proposal", action: "APPROVE" }, { beforeCommit: hook })).toMatchObject({ ok: false });
+    expect(mocks.proposalUpdate).not.toHaveBeenCalled();
+  });
+
   it("rejects without changing a punch", async () => {
     expect(await decideProposal(actor, { id: "proposal", action: "REJECT" })).toMatchObject({ ok: true, status: "REJECTED" });
     expect(mocks.close).not.toHaveBeenCalled();
