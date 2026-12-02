@@ -62,3 +62,6 @@ logs/
 /e2e/.auth/
 /playwright-report/
 /test-results/
+
+# Company handbook: not in the public repo. deploy.sh copies it into the build context.
+/private-documents/

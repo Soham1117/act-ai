@@ -78,6 +78,10 @@ mkdir -p "$WORK/src"
 git archive HEAD act-erp-ai | tar -x -C "$WORK/src"
 CTX="$WORK/src/act-erp-ai/apps/web"
 DOCKERFILE="$WORK/src/act-erp-ai/infra/Dockerfile.web"
+# Private files kept out of the public repo but needed in the image (gitignored).
+PRIVATE_DOCS=act-erp-ai/apps/web/private-documents
+[ -f "$PRIVATE_DOCS/2026_Handbook_Revised.pdf" ] || { echo "ABORT: $PRIVATE_DOCS/2026_Handbook_Revised.pdf is missing"; exit 1; }
+cp -r "$PRIVATE_DOCS" "$CTX/"
 ssh_ "cat $REMOTE_ROOT/apps/web/.env.prod" > "$WORK/env_prod"
 chmod 600 "$WORK/env_prod"
 lap "exported $SHA"
