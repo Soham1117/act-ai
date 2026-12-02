@@ -1,8 +1,9 @@
 "use client";
 
-import { useEffect, useId, useRef, useState } from "react";
+import { useId, useState } from "react";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
+import { Popover, PopoverClose, PopoverContent, PopoverTrigger } from "@/components/ui/popover";
 import { formatBusinessTime } from "@/lib/format";
 
 type Side = "in" | "out";
@@ -43,11 +44,8 @@ export function PunchPhotos({
   clockOut,
   inOnly = false,
 }: Props) {
-  const [open, setOpen] = useState(false);
   const [failed, setFailed] = useState<Record<Side, boolean>>({ in: false, out: false });
-  const panelId = useId();
-  const triggerRef = useRef<HTMLButtonElement | null>(null);
-  const restoreFocus = useRef(false);
+  const titleId = useId();
   const fromKiosk = source === "KIOSK";
   const sides: Side[] = inOnly ? ["in"] : ["in", "out"];
   const timeOf = (s: Side) => (s === "in" ? clockIn : clockOut);
@@ -61,114 +59,101 @@ export function PunchPhotos({
     if (el && el.complete && el.naturalWidth === 0) queueMicrotask(() => markFailed(s));
   };
 
-  useEffect(() => {
-    if (!open && restoreFocus.current) {
-      restoreFocus.current = false;
-      triggerRef.current?.focus();
-    }
-  }, [open]);
-
-  function closePanel() {
-    restoreFocus.current = true;
-    setOpen(false);
-  }
-
-  function onThumbnailClick(el: HTMLButtonElement) {
-    if (open) {
-      closePanel();
-      return;
-    }
-    triggerRef.current = el;
-    setOpen(true);
-  }
-
   if (!hasIn && !hasOut && !fromKiosk) return null;
 
+  const available = sides.filter(has);
+  const previewSides = sides.filter((s) => s === "in" || clockOut || hasOut);
+
   return (
-    <div
-      className={
-        open
-          ? "col-span-full w-full min-w-0 basis-full whitespace-normal"
-          : "min-w-0 whitespace-normal"
-      }
-    >
-      <div className="flex flex-wrap items-center gap-1">
-        {sides.map((s) =>
-          (s === "in" ? hasIn : hasOut) && gone(s) ? (
-            <Badge key={s} variant="outline" className="text-[10px] font-normal text-muted-foreground">
-              Photo expired{inOnly ? "" : s === "in" ? " (in)" : " (out)"}
-            </Badge>
-          ) : has(s) ? (
+    <Popover>
+      <div className="flex min-w-0 flex-wrap items-center gap-1 whitespace-normal">
+        {available.length > 0 && (
+          <PopoverTrigger asChild>
             <button
-              key={s}
               type="button"
-              onClick={(e) => onThumbnailClick(e.currentTarget)}
-              title={s === "in" ? "Clock in photo" : "Clock out photo"}
-              aria-expanded={open}
-              aria-controls={open ? panelId : undefined}
-              className="h-8 w-8 shrink-0 overflow-hidden rounded border bg-muted"
+              title={available[0] === "in" ? "Clock in photo" : "Clock out photo"}
+              aria-label="View punch photos"
+              className="flex min-h-11 min-w-11 shrink-0 items-center justify-center gap-1 rounded-md p-0.5 hover:bg-accent focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring md:min-h-9 md:min-w-9"
             >
-              {/* eslint-disable-next-line @next/next/no-img-element */}
-              <img
-                src={photoUrl(type, entryId, s)}
-                alt={s === "in" ? "Clock in" : "Clock out"}
-                loading="lazy"
-                onError={() => markFailed(s)}
-                ref={checkLoaded(s)}
-                className="h-full w-full object-cover"
-              />
+              {available.map((s) => (
+                // eslint-disable-next-line @next/next/no-img-element
+                <img
+                  key={s}
+                  src={photoUrl(type, entryId, s)}
+                  alt={s === "in" ? "Clock in" : "Clock out"}
+                  width={32}
+                  height={32}
+                  loading="lazy"
+                  onError={() => markFailed(s)}
+                  ref={checkLoaded(s)}
+                  className="size-8 rounded border bg-muted object-cover"
+                />
+              ))}
             </button>
-          ) : fromKiosk && (s === "in" || clockOut) ? (
-            <Badge key={s} variant="outline" className="text-[10px] font-normal text-muted-foreground">
-              No photo{inOnly ? "" : s === "in" ? " (in)" : " (out)"}
-            </Badge>
-          ) : null,
+          </PopoverTrigger>
         )}
+        {sides.map((s) => {
+          const stored = s === "in" ? hasIn : hasOut;
+          const status = stored && gone(s)
+            ? "Photo expired"
+            : !stored && fromKiosk && (s === "in" || clockOut)
+              ? "No photo"
+              : null;
+          return status && (
+            <Badge key={s} variant="outline" className="text-[10px] font-normal text-muted-foreground">
+              {status}{inOnly ? "" : s === "in" ? " (in)" : " (out)"}
+            </Badge>
+          );
+        })}
       </div>
-      {open && (
-        <section
-          id={panelId}
-          aria-label="Punch photos"
-          className="mt-2 min-w-0 space-y-3 rounded-md border bg-card p-3 text-left"
-        >
-          <p className="text-sm font-medium">Punch photos</p>
-          <div className="grid gap-4 sm:grid-cols-2">
-            {sides.map((s) => {
-              const t = s === "in" ? clockIn : clockOut;
-              return (
-                <div key={s} className="space-y-1">
-                  <p className="text-sm font-medium">
-                    {s === "in" ? "Clock in" : "Clock out"}
-                    {t && (
-                      <span className="ml-2 font-mono text-xs font-normal text-muted-foreground">
-                        {formatBusinessTime(t)}
-                      </span>
-                    )}
-                  </p>
-                  {has(s) ? (
-                    // eslint-disable-next-line @next/next/no-img-element
-                    <img
-                      src={photoUrl(type, entryId, s)}
-                      alt={s === "in" ? "Clock in" : "Clock out"}
-                      loading="lazy"
-                      onError={() => markFailed(s)}
-                      ref={checkLoaded(s)}
-                      className="aspect-[4/3] w-full rounded-md border bg-muted object-cover"
-                    />
-                  ) : (
-                    <div className="grid aspect-[4/3] w-full place-items-center rounded-md border bg-muted text-xs text-muted-foreground">
-                      {(s === "in" ? hasIn : hasOut) ? "Photo expired (kept 30 days)" : "No photo"}
-                    </div>
+      <PopoverContent
+        aria-labelledby={titleId}
+        align="end"
+        sideOffset={8}
+        collisionPadding={12}
+        className="max-h-[var(--radix-popover-content-available-height)] w-[min(32rem,var(--radix-popover-content-available-width))] space-y-3 overflow-y-auto overscroll-contain whitespace-normal text-left motion-reduce:animate-none"
+      >
+        <p id={titleId} className="text-sm font-semibold">Punch photos</p>
+        <div className={previewSides.length === 2 ? "grid grid-cols-2 gap-3" : "max-w-64"}>
+          {previewSides.map((s) => {
+            const t = timeOf(s);
+            const label = s === "in" ? "Clock in" : "Clock out";
+            return (
+              <figure key={s} className="min-w-0 space-y-2">
+                <figcaption className="flex flex-wrap items-baseline gap-x-2 gap-y-0.5 text-sm font-medium">
+                  <span>{label}</span>
+                  {t && (
+                    <span className="whitespace-nowrap font-mono text-xs font-normal text-muted-foreground">
+                      {formatBusinessTime(t)}
+                    </span>
                   )}
-                </div>
-              );
-            })}
-          </div>
-          <Button type="button" variant="outline" className="min-h-11 md:min-h-9" onClick={closePanel}>
+                </figcaption>
+                {has(s) ? (
+                  // eslint-disable-next-line @next/next/no-img-element
+                  <img
+                    src={photoUrl(type, entryId, s)}
+                    alt={label}
+                    width={320}
+                    height={240}
+                    onError={() => markFailed(s)}
+                    ref={checkLoaded(s)}
+                    className="aspect-[4/3] w-full rounded-md border bg-muted object-contain"
+                  />
+                ) : (
+                  <div className="grid aspect-[4/3] w-full place-items-center rounded-md border bg-muted p-2 text-center text-xs text-muted-foreground">
+                    {(s === "in" ? hasIn : hasOut) ? "Photo expired (kept 30 days)" : "No photo"}
+                  </div>
+                )}
+              </figure>
+            );
+          })}
+        </div>
+        <PopoverClose asChild>
+          <Button type="button" variant="outline" className="min-h-11 md:min-h-9">
             Close
           </Button>
-        </section>
-      )}
-    </div>
+        </PopoverClose>
+      </PopoverContent>
+    </Popover>
   );
 }

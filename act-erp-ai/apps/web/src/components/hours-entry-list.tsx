@@ -97,7 +97,7 @@ function Person({
         <span className="block max-w-56 truncate text-sm font-medium" title={row.name}>
           {row.name}
         </span>
-        <div className="flex min-w-0 items-center gap-1.5">
+        <div className="flex min-w-0 flex-wrap items-center gap-1.5">
           <span className="block min-w-0 truncate text-[11px] text-muted-foreground" title={row.code}>
             {row.code}
           </span>

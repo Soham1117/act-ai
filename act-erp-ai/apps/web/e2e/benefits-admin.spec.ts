@@ -175,8 +175,19 @@ test.describe("admin benefits: plan catalog", () => {
   test("deactivating a plan keeps history and takes it out of the enrolment picker", async ({ page }) => {
     const p = await plan("AdmPlan Retire Me", "VISION");
     await page.goto("/admin/benefits");
-    answerNextDialog(page);
-    await cardOf(page, "AdmPlan Retire Me", "Deactivate").getByRole("button", { name: "Deactivate" }).click();
+    const card = cardOf(page, "AdmPlan Retire Me", "Deactivate");
+    const trigger = card.getByRole("button", { name: "Deactivate" });
+    await expect(trigger).toBeVisible();
+    const height = await card.evaluate((el) => el.getBoundingClientRect().height);
+    await trigger.click();
+    const confirmation = page.getByRole("dialog", { name: "Deactivate" });
+    await expect(confirmation.getByText(/AdmPlan Retire Me/)).toBeVisible();
+    expect(await card.evaluate((el) => el.getBoundingClientRect().height)).toBe(height);
+    await confirmation.getByRole("button", { name: "Cancel" }).click();
+    await expect(trigger).toBeFocused();
+    expect((await db.benefitPlan.findUniqueOrThrow({ where: { id: p.id } })).isActive).toBe(true);
+    await trigger.click();
+    await confirmation.getByRole("button", { name: "Deactivate" }).click();
     await expect(toast(page, "Plan deactivated")).toBeVisible();
     expect((await db.benefitPlan.findUniqueOrThrow({ where: { id: p.id } })).isActive).toBe(false);
     await expect(page.getByText("Inactive").first()).toBeVisible();
@@ -184,7 +195,7 @@ test.describe("admin benefits: plan catalog", () => {
     await page.goto(`/admin/employees/${beaId}`);
     await page.getByRole("tab", { name: "Benefits" }).click();
     await page.getByRole("button", { name: "Enroll" }).click();
-    await labelled(page.getByRole("dialog", { name: "New enrollment" }), "Plan").click();
+    await page.getByRole("combobox", { name: "Plan", exact: true }).click();
     await expect(page.getByRole("option", { name: /AdmPlan Retire Me/ })).toHaveCount(0);
   });
 

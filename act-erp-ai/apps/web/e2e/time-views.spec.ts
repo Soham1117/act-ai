@@ -1,13 +1,14 @@
 import { test, expect } from "@playwright/test";
 import { businessYmd, db } from "./support/db";
 import { PT, entriesUrl, makeEntry, putFakeS3 } from "./support/payroll-time";
+import { makeEntry as makeContractEntry, makeWorker } from "./support/contract";
 import { ADMIN_STATE } from "./support/test-data";
 
 test.use({ storageState: ADMIN_STATE });
 
-// Smallest valid JPEG (1x1), so the browser can really decode the punch photo.
+// Small grayscale JPEG that browsers can decode.
 const JPEG = Buffer.from(
-  "/9j/4AAQSkZJRgABAQEASABIAAD/2wBDAP//////////////////////////////////////////////////////////////////////////////////////wgALCAABAAEBAREA/8QAFBABAAAAAAAAAAAAAAAAAAAAAP/aAAgBAQABPxA=",
+  "/9j/4AAQSkZJRgABAQAAAQABAAD/2wBDAAgGBgcGBQgHBwcJCQgKDBQNDAsLDBkSEw8UHRofHh0aHBwgJC4nICIsIxwcKDcpLDAxNDQ0Hyc5PTgyPC4zNDL/wAALCAAIAAgBAREA/8QAFAABAAAAAAAAAAAAAAAAAAAAAP/EABQQAQAAAAAAAAAAAAAAAAAAAAD/2gAIAQEAAD8AP//Z",
   "base64",
 );
 
@@ -59,6 +60,8 @@ test.describe("admin time tracking: Central time display", () => {
 
 test.describe("admin time tracking: kiosk punch photos", () => {
   const made: string[] = [];
+  const entryRow = (page: import("@playwright/test").Page, id: string) =>
+    page.locator(`[data-hours-entry="${id}"]`).filter({ visible: true });
   test.afterEach(async () => {
     await db.timeEntry.deleteMany({ where: { id: { in: made.splice(0) } } });
   });
@@ -83,24 +86,60 @@ test.describe("admin time tracking: kiosk punch photos", () => {
   test("a recent kiosk punch shows both photos, which really load, and opens them large", async ({ page }) => {
     await putFakeS3("kiosk-photos/pt-kira-in.jpg", JPEG, "image/jpeg");
     await putFakeS3("kiosk-photos/pt-kira-out.jpg", JPEG, "image/jpeg");
-    const { ymd } = await kioskEntry(5, 1, { in: "kiosk-photos/pt-kira-in.jpg", out: "kiosk-photos/pt-kira-out.jpg" });
+    const { e, ymd } = await kioskEntry(5, 1, { in: "kiosk-photos/pt-kira-in.jpg", out: "kiosk-photos/pt-kira-out.jpg" });
     await page.goto(entriesUrl(PT.kira.name, ymd, businessYmd(0)));
-    const row = line(page, PT.kira.name);
-    await expect(row).toContainText("E2E Kiosk");
+    const row = entryRow(page, e.id);
     const thumbIn = row.getByRole("img", { name: "Clock in" });
     await expect(thumbIn).toBeVisible();
     await expect.poll(() => thumbIn.evaluate((i: HTMLImageElement) => i.naturalWidth)).toBeGreaterThan(0);
     await expect(row.getByRole("img", { name: "Clock out" })).toBeVisible();
-    await row.getByTitle("Clock in photo").click();
+    const trigger = row.getByRole("button", { name: "View punch photos" });
+    const rowHeight = await row.evaluate((el) => el.getBoundingClientRect().height);
+    await trigger.click();
     const dialog = page.getByRole("dialog", { name: /punch photos/i });
     await expect(dialog.getByRole("img", { name: "Clock in" })).toBeVisible();
     await expect(dialog.getByRole("img", { name: "Clock out" })).toBeVisible();
+    expect(await row.evaluate((el) => el.getBoundingClientRect().height)).toBe(rowHeight);
+    const box = await dialog.boundingBox();
+    expect(box!.x).toBeGreaterThanOrEqual(0);
+    expect(box!.x + box!.width).toBeLessThanOrEqual(page.viewportSize()!.width);
+    await page.keyboard.press("Escape");
+    await expect(dialog).toBeHidden();
+    await expect(trigger).toBeFocused();
+  });
+
+  test("contract hours preview fits beside a missing photo without expanding the row", async ({ page }) => {
+    const worker = await makeWorker({ name: "Aleksandra Wiśniewska-Kowalczyk" });
+    try {
+      const entry = await makeContractEntry(worker.id, { in: "11:59", out: "12:01" });
+      const key = "kiosk-photos/contract-preview-in.jpg";
+      await putFakeS3(key, JPEG, "image/jpeg");
+      await db.contractTimeEntry.update({
+        where: { id: entry.id },
+        data: { kioskSlug: "test-kiosk", clockInPhotoKey: key },
+      });
+      const date = businessYmd(1);
+      await page.goto(`/admin/hours/contract-workers?from=${date}&to=${date}&worker=${worker.id}`);
+      const row = entryRow(page, entry.id);
+      await expect(row.getByText("No photo (out)")).toBeVisible();
+      const height = await row.evaluate((el) => el.getBoundingClientRect().height);
+      await row.getByRole("button", { name: "View punch photos" }).click();
+      const preview = page.getByRole("dialog", { name: "Punch photos" });
+      await expect(preview.getByRole("img", { name: "Clock in" })).toBeVisible();
+      await expect(preview.getByText("No photo", { exact: true })).toBeVisible();
+      expect(await row.evaluate((el) => el.getBoundingClientRect().height)).toBe(height);
+      await preview.getByRole("button", { name: "Close" }).click();
+      await expect(preview).toBeHidden();
+    } finally {
+      await db.contractTimeEntry.deleteMany({ where: { contractWorkerId: worker.id } });
+      await db.contractWorker.delete({ where: { id: worker.id } });
+    }
   });
 
   test("a kiosk punch with no stored photo says 'No photo'", async ({ page }) => {
-    const { ymd } = await kioskEntry(5, 1, {});
+    const { e, ymd } = await kioskEntry(5, 1, {});
     await page.goto(entriesUrl(PT.kira.name, ymd, businessYmd(0)));
-    const row = line(page, PT.kira.name);
+    const row = entryRow(page, e.id);
     await expect(row.getByText("No photo (in)")).toBeVisible();
     await expect(row.getByText("No photo (out)")).toBeVisible();
   });
@@ -116,24 +155,22 @@ test.describe("admin time tracking: kiosk punch photos", () => {
     const photoRequests: string[] = [];
     page.on("request", (r) => r.url().includes("/api/punch-photo") && photoRequests.push(r.url()));
     await page.goto(entriesUrl(PT.kira.name, "2025-09-02", "2025-09-02"));
-    const row = line(page, PT.kira.name);
+    const row = entryRow(page, old.id);
     await expect(row.getByText("Photo expired (in)")).toBeVisible();
     await expect(row.getByText("Photo expired (out)")).toBeVisible();
     await expect(row.getByRole("img", { name: /^Clock (in|out)$/ })).toHaveCount(0);
     expect(photoRequests).toHaveLength(0);
   });
 
-  // BUG (minor): src/components/punch-photos.tsx attaches onError in React; when the 404 arrives before hydration the
-  // error event is missed and a broken image stays on screen instead of "Photo expired". Proposed fix: after mount, check img.complete && naturalWidth === 0 in a ref callback.
   test("a photo missing from storage falls back to 'Photo expired' instead of a broken image", async ({ page }) => {
-    const { ymd } = await kioskEntry(5, 1, { in: "kiosk-photos/pt-kira-missing.jpg" });
+    const { e, ymd } = await kioskEntry(5, 1, { in: "kiosk-photos/pt-kira-missing.jpg" });
     await page.goto(entriesUrl(PT.kira.name, ymd, businessYmd(0)));
-    await expect(line(page, PT.kira.name).getByText("Photo expired (in)")).toBeVisible();
+    await expect(entryRow(page, e.id).getByText("Photo expired (in)")).toBeVisible();
   });
 
   test("manual entries show no photo badges", async ({ page }) => {
     await page.goto(entriesUrl(PT.dana.name, "2024-03-01", "2024-03-31"));
-    await expect(page.getByText(/photo/i)).toHaveCount(0);
+    await expect(page.locator("[data-hours-entry]").filter({ visible: true }).getByText(/photo/i)).toHaveCount(0);
   });
 
   test("the photo API is admin-only", async ({ browser, page }) => {

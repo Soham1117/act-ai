@@ -1,9 +1,10 @@
 "use client";
 
-import { useEffect, useId, useRef, useState, useTransition } from "react";
+import { useId, useState, useTransition } from "react";
 import { Button } from "@/components/ui/button";
+import { Popover, PopoverClose, PopoverContent, PopoverTrigger } from "@/components/ui/popover";
 
-/** Keeps destructive confirmation in the document flow beside its action. */
+/** Anchors confirmation to its action without expanding the surrounding row. */
 export function InlineConfirmAction({
   label,
   message,
@@ -24,79 +25,52 @@ export function InlineConfirmAction({
   const [open, setOpen] = useState(false);
   const [pending, startTransition] = useTransition();
   const id = useId();
-  const trigger = useRef<HTMLButtonElement>(null);
-  const cancel = useRef<HTMLButtonElement>(null);
-  const restoreFocus = useRef(false);
-
-  useEffect(() => {
-    if (open) cancel.current?.focus();
-    else if (!pending && restoreFocus.current) {
-      restoreFocus.current = false;
-      trigger.current?.focus();
-    }
-  }, [open, pending]);
-
-  function close() {
-    restoreFocus.current = true;
-    setOpen(false);
-  }
-
   return (
-    <div
-      className={
-        open
-          ? "col-span-full w-full min-w-0 basis-full whitespace-normal"
-          : "min-w-0 whitespace-normal"
-      }
-    >
-      <Button
-        ref={trigger}
-        type="button"
-        variant={variant}
-        className={className ?? "min-h-11 md:min-h-9"}
-        aria-label={label}
-        aria-expanded={open}
-        aria-controls={open ? id : undefined}
-        disabled={pending}
-        onClick={() => (open ? close() : setOpen(true))}
-      >
-        {children}
-      </Button>
-      {open && (
-        <section
-          id={id}
+    <Popover open={open} onOpenChange={(next) => { if (!pending) setOpen(next); }}>
+      <PopoverTrigger asChild>
+        <Button
+          type="button"
+          variant={variant}
+          className={className ?? "min-h-11 md:min-h-9"}
           aria-label={label}
-          aria-busy={pending}
-          className="mt-2 space-y-3 rounded-md border p-3 text-left"
+          disabled={pending}
         >
-          <p className="break-words text-sm">{message}</p>
-          <div className="flex flex-wrap gap-2">
-            <Button
-              ref={cancel}
-              type="button"
-              variant="outline"
-              className="min-h-11"
-              disabled={pending}
-              onClick={close}
-            >
+          {children}
+        </Button>
+      </PopoverTrigger>
+      <PopoverContent
+        aria-label={label}
+        aria-describedby={id}
+        aria-busy={pending}
+        align="end"
+        sideOffset={8}
+        collisionPadding={12}
+        onEscapeKeyDown={(event) => { if (pending) event.preventDefault(); }}
+        onInteractOutside={(event) => { if (pending) event.preventDefault(); }}
+        className="max-h-[var(--radix-popover-content-available-height)] w-[min(22rem,var(--radix-popover-content-available-width))] space-y-3 overflow-y-auto overscroll-contain whitespace-normal text-left motion-reduce:animate-none"
+      >
+        <p id={id} className="break-words text-sm">{message}</p>
+        <div className="flex flex-wrap justify-end gap-2">
+          <PopoverClose asChild>
+            <Button type="button" variant="outline" className="min-h-11" disabled={pending}>
               {cancelLabel}
             </Button>
-            <Button
-              type="button"
-              variant="destructive"
-              className="min-h-11"
-              disabled={pending}
-              onClick={() => {
-                startTransition(async () => {
-                  if (await onConfirm()) close();
-                });
-              }}
-            >
-              {label}
-            </Button>
-          </div>
-        </section>
-      )}
-    </div>
+          </PopoverClose>
+          <Button
+            type="button"
+            variant="destructive"
+            className="min-h-11"
+            disabled={pending}
+            onClick={() => {
+              startTransition(async () => {
+                if (await onConfirm()) setOpen(false);
+              });
+            }}
+          >
+            {label}
+          </Button>
+        </div>
+      </PopoverContent>
+    </Popover>
   );
 }
