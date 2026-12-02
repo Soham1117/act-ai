@@ -1,6 +1,5 @@
 import { test, expect } from "@playwright/test";
-import { db } from "./support/db";
-import { SS, SS_OLIVE_DOC_TITLE, empDbId, loginState } from "./support/self-service";
+import { SS, loginState } from "./support/self-service";
 
 // My details is a read-only view of the signed-in employee's own record (Sam).
 test.use({ storageState: "e2e/.auth/sam-details.json" });
@@ -9,26 +8,14 @@ test.beforeAll(async ({ browser }) => {
   await loginState(browser, SS.sam, "sam-details");
 });
 
-test("shows the signed-in employee's own details across the tabs", async ({ page }) => {
-  const id = await empDbId(SS.sam);
-  const adminUser = await db.user.findFirstOrThrow({ where: { role: "ADMIN" } });
-  const doc = await db.document.create({
-    data: { employeeId: id, title: "Sam's offer letter", fileName: `${id}/offer.pdf`, fileType: "application/pdf", fileUrl: "x", documentType: "ONBOARDING", uploadedById: adminUser.id },
-  });
-  try {
-    await page.goto("/dashboard/my-details");
-    await expect(page.getByText(SS.sam.name).first()).toBeVisible();
-    await expect(page.getByText(SS.sam.email).first()).toBeVisible();
-    for (const tab of ["Basic info", "Work", "Time clock", "Leave", "Payroll", "Documents", "Benefits", "Training"]) {
-      await page.getByRole("tab", { name: tab }).click();
-    }
-    await page.getByRole("tab", { name: "Documents" }).click();
-    await expect(page.getByText("Sam's offer letter")).toBeVisible();
-    await expect(page.getByText(SS_OLIVE_DOC_TITLE)).toHaveCount(0);
-    await expect(page.getByText("Olive Other")).toHaveCount(0);
-  } finally {
-    await db.document.delete({ where: { id: doc.id } });
-  }
+test("shows only profile and work tabs for the signed-in employee", async ({ page }) => {
+  await page.goto("/dashboard/my-details");
+  await expect(page.getByText(SS.sam.name).first()).toBeVisible();
+  await expect(page.getByText(SS.sam.email).first()).toBeVisible();
+  await expect(page.getByRole("tab")).toHaveText(["Basic info", "Work"]);
+  await page.getByRole("tab", { name: "Work" }).click();
+  await expect(page.getByRole("tabpanel")).toBeVisible();
+  await expect(page.getByText("Olive Other")).toHaveCount(0);
 });
 
 test("has no edit controls (details are changed through a request)", async ({ page }) => {
