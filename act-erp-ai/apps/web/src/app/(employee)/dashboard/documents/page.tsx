@@ -33,13 +33,26 @@ export default async function MyDocumentsPage() {
     }
   };
 
-  const docs = await safe(
+  const personalDocs = await safe(
     db.document.findMany({
       where: { employeeId: user.employeeId },
       orderBy: { uploadedAt: "desc" },
     }),
     [],
   );
+  const docs: Doc[] = [
+    {
+      id: "2026-employee-handbook",
+      title: locale.startsWith("es") ? "Manual del empleado 2026" : "2026 Employee Handbook",
+      description: null,
+      fileType: "PDF",
+      downloadUrl: "/api/documents/employee-handbook",
+      documentType: "COMPANY",
+      uploadedAt: null,
+      uploadedById: null,
+    },
+    ...personalDocs,
+  ];
 
   const grouped = TYPES.reduce<Record<string, typeof docs>>((acc, t) => {
     acc[t] = docs.filter((d) => d.documentType === t);
@@ -112,9 +125,9 @@ type Doc = {
   title: string;
   description: string | null;
   fileType: string;
-  fileUrl: string;
+  downloadUrl?: string;
   documentType: "PERSONAL" | "COMPANY" | "ONBOARDING" | "BENEFITS" | "TRAINING";
-  uploadedAt: Date;
+  uploadedAt: Date | null;
   uploadedById: string | null;
 };
 
@@ -159,15 +172,17 @@ function DocList({
                   <Badge variant="outline" className="text-[10px]">
                     {t(tType(d.documentType))}
                   </Badge>
-                  <span className="text-[10px] text-muted-foreground">
-                    {formatDateTime(d.uploadedAt)}
-                  </span>
+                  {d.uploadedAt && (
+                    <span className="text-[10px] text-muted-foreground">
+                      {formatDateTime(d.uploadedAt)}
+                    </span>
+                  )}
                 </div>
               </div>
             </div>
             <div className="mt-3 flex flex-wrap items-center gap-2">
               <Link
-                href={`/api/documents/${d.id}/file`}
+                href={d.downloadUrl ?? `/api/documents/${d.id}/file`}
                 target="_blank"
                 rel="noopener noreferrer"
                 className="flex min-h-11 flex-1 items-center justify-center rounded-md border text-xs hover:bg-muted md:min-h-9"

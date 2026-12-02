@@ -1,4 +1,5 @@
 import { test, expect, type Locator, type Page } from "@playwright/test";
+import { readFile } from "node:fs/promises";
 import { db } from "./support/db";
 import { fakeS3Keys } from "./support/fake-s3";
 import { delayServerActions, expectNoCrash, failServerActions, toast } from "./support/helpers";
@@ -51,6 +52,30 @@ async function fillUpload(d: Locator, file: { name: string; mimeType: string; bu
 }
 
 test.describe("documents: employee upload, download, delete", () => {
+  test("shares the handbook through Company documents and requires sign-in", async ({ page, playwright }) => {
+    await page.goto("/dashboard/documents");
+    await page.getByRole("tab", { name: "Company (1)" }).click();
+    const card = page.getByRole("tabpanel");
+    await expect(card.getByText("2026 Employee Handbook")).toBeVisible();
+    const url = await card.getByRole("link", { name: "Download" }).getAttribute("href");
+    const response = await page.request.get(url!);
+    expect(response.status()).toBe(200);
+    expect(response.headers()["content-type"]).toBe("application/pdf");
+    expect((await response.body()).equals(await readFile("private-documents/2026_Handbook_Revised.pdf"))).toBe(true);
+
+    const guest = await playwright.request.newContext({
+      baseURL: BASE_URL,
+      storageState: { cookies: [], origins: [] },
+    });
+    try {
+      const redirect = await guest.get(url!, { maxRedirects: 0 });
+      expect(redirect.status()).toBe(307);
+      expect(redirect.headers().location).toContain("/login");
+    } finally {
+      await guest.dispose();
+    }
+  });
+
   test("uploads a PDF: stored, listed, audited, and downloads back byte for byte", async ({ page }) => {
     const d = await openUpload(page);
     const f = pdfFile("passport.pdf");
@@ -64,7 +89,7 @@ test.describe("documents: employee upload, download, delete", () => {
     expect(doc).toMatchObject({ title: "My passport copy", description: "Front page", documentType: "PERSONAL", fileType: "application/pdf", uploadedById: expect.any(String) });
     expect((await fakeS3Keys()).some((k) => k.endsWith(`documents/${doc!.fileName}`))).toBe(true);
     expect(await db.auditLog.count({ where: { action: "document.upload", resource: `Document:${doc!.id}` } })).toBe(1);
-    await expect(page.getByText("1 document accessible to you.")).toBeVisible();
+    await expect(page.getByText("2 documents accessible to you.")).toBeVisible();
     await expect(page.getByText("My passport copy")).toBeVisible();
 
     const res = await page.request.get(`/api/documents/${doc!.id}/file?download=1`);

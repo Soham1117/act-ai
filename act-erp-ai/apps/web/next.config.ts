@@ -20,6 +20,9 @@ const nextConfig: NextConfig = {
   // Standalone server bundle for the Docker image (infra/Dockerfile.web).
   output: "standalone",
   outputFileTracingRoot: path.resolve(__dirname),
+  outputFileTracingIncludes: {
+    "/api/documents/employee-handbook": ["./private-documents/2026_Handbook_Revised.pdf"],
+  },
   // Pin Turbopack's workspace root to this app — silences the lockfile warning
   // when developing inside a parent that has its own package-lock.json.
   turbopack: {
